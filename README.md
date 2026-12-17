@@ -12,7 +12,7 @@ Read-only interactive CSV/TSV viewer for the terminal, written in Go with Bubble
 - `?` help overlay
 - Handles quoted fields, embedded newlines, ragged rows, a UTF-8 BOM, empty files, and wide Unicode characters
 - Caps column width at 40 cells and truncates with `…`; escapes control characters so file content cannot corrupt the terminal
-- Loads and searches in the background, and renders only visible rows and columns
+- Lazily indexes files in the background, searches off the UI goroutine, caches visible blocks with a bounded cache, and renders only visible rows and columns
 - Handles terminal resize, and reads keys from the controlling terminal when data is piped in
 
 ## Install
@@ -72,10 +72,10 @@ cat data.csv | viewsv
 | `↑` / `k`, `↓` / `j` | Move cursor up / down |
 | `←` / `h`, `→` / `l` | Move cursor left / right |
 | `PgUp` / `PgDn` | Page up / down |
-| `g` / `G` | First / last row |
+| `g` / `G` | First / last row (`G` unavailable while indexing) |
 | `0` / `$` | First / last column |
 | `Enter` | Show full cell value in a popup |
-| `/` | Search all data cells |
+| `/` | Search all data cells (unavailable while indexing) |
 | `n` / `N` | Next / previous match (wraps) |
 | `Esc` | Clear search, or close the current overlay |
 | `?` | Open help overlay |
@@ -97,7 +97,8 @@ Help overlay: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` scroll when the termi
 
 ## Notes
 
-- The whole input is read into memory; this is intended for files up to roughly 100 MB.
+- Files are read lazily: the first rows appear immediately, and a background pass makes exact total rows, `G`, search, final columns, and widths available. `G` and `/` are unavailable while indexing; the status bar shows indexing progress.
+- Memory stays bounded except for a single row/cell; piped stdin is spooled to a temporary file (deleted automatically), and large search hit lists and checkpoint metadata spill to temporary files. Temp files need a writable `TMPDIR`.
 - Control characters in cell content are escaped for terminal safety: ESC appears as `^[`, newline as `\n`, tab as `\t`, NUL as `^@`, C1 controls as `\u0085`-style escapes, and invalid UTF-8 is replaced with `�`.
 - Column widths are capped at 40 cells and long values are truncated with `…` in the table; the popup shows the complete value.
 - With piped input, data is read from stdin and keyboard input from `/dev/tty`.

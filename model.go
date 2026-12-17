@@ -266,6 +266,7 @@ func (m *Model) close() {
 	if hits := m.cancelSearch(); hits != nil {
 		hits.close()
 	}
+	m.searchRunning = false
 	if m.store != nil {
 		m.store.close()
 	}

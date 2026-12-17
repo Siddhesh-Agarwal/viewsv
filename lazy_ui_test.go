@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -598,6 +602,193 @@ func TestLazyModelMetadataReadableDuringBlockedSpilledLookup(t *testing.T) {
 	}
 	if got.flagsCmd != nil {
 		t.Fatal("ensureFlagsCmd returned a command while all visible blocks were flagged")
+	}
+}
+
+func TestStdinEarlyRowsBeforeEOFThenFinalize(t *testing.T) {
+	pr, pw := io.Pipe()
+	m := newModelWithLimits("", "<stdin>", ',', false, defaultLimits())
+	m.stdin = pr
+	m.termW, m.termH = 40, 10
+	t.Cleanup(func() {
+		m.close()
+		pw.Close()
+	})
+
+	var b strings.Builder
+	b.WriteString("a,b\n")
+	for i := 0; i < defaultLimits().initialScanRows; i++ {
+		fmt.Fprintf(&b, "row%d,x\n", i)
+	}
+	written := make(chan error, 1)
+	go func() { _, err := io.WriteString(pw, b.String()); written <- err }()
+
+	msg := m.Init()()
+	opened, ok := msg.(openedMsg)
+	if !ok {
+		t.Fatalf("Init msg = %T", msg)
+	}
+	if opened.err != nil || opened.res.Err != nil {
+		t.Fatalf("open err = %v scan err = %v", opened.err, opened.res.Err)
+	}
+	_, nextCmd := m.Update(opened)
+	if err := <-written; err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	if !m.meta.Indexing || m.meta.Rows != defaultLimits().initialScanRows {
+		t.Fatalf("early meta = %+v", m.meta)
+	}
+	plain := ansi.Strip(m.View())
+	if !strings.Contains(plain, "row0") || !strings.Contains(plain, "indexing") {
+		t.Fatalf("early view = %q", plain)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	drainCommands(t, m, nextCmd)
+	if m.meta.Indexing || m.meta.Rows != defaultLimits().initialScanRows {
+		t.Fatalf("final meta = %+v", m.meta)
+	}
+	plain = ansi.Strip(m.View())
+	if !strings.Contains(plain, "row 1/128") {
+		t.Fatalf("final view = %q", plain)
+	}
+}
+
+func TestFileModelReportsProgressAndFinalizes(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("a,b\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&b, "r%d,x\n", i)
+	}
+	path := filepath.Join(t.TempDir(), "data.csv")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newModel(path, "data.csv", 0, false)
+	t.Cleanup(m.close)
+	m.termW, m.termH = 40, 10
+	msg := m.Init()()
+	opened, ok := msg.(openedMsg)
+	if !ok {
+		t.Fatalf("Init msg = %T, want openedMsg", msg)
+	}
+	if opened.err != nil || opened.res.Err != nil {
+		t.Fatalf("open err = %v scan err = %v", opened.err, opened.res.Err)
+	}
+	_, next := m.Update(opened)
+	if !m.meta.Indexing {
+		t.Fatalf("meta not indexing: %+v", m.meta)
+	}
+	if m.meta.TotalBytes <= 0 {
+		t.Fatalf("TotalBytes = %d, want > 0", m.meta.TotalBytes)
+	}
+	status := m.statusText()
+	if !strings.Contains(status, "indexing") || !strings.Contains(status, "%") {
+		t.Fatalf("status = %q, want indexing progress with %%", status)
+	}
+	drainCommands(t, m, next)
+	if m.meta.Indexing || m.meta.Rows != 300 {
+		t.Fatalf("final meta = %+v, want done with 300 rows", m.meta)
+	}
+	if !strings.Contains(m.statusText(), "row 1/300") {
+		t.Fatalf("final status = %q, want row 1/300", m.statusText())
+	}
+	m.close()
+	m.close()
+	if res := m.store.scan(1); !errors.Is(res.Err, errTableStoreClosed) {
+		t.Fatalf("scan after close err = %v, want errTableStoreClosed", res.Err)
+	}
+	if _, err := m.store.loadBlock(0); !errors.Is(err, errTableStoreClosed) {
+		t.Fatalf("loadBlock after close err = %v, want errTableStoreClosed", err)
+	}
+	if _, err := m.store.search(context.Background(), "r1", m.lim.hitMemBytes); !errors.Is(err, errTableStoreClosed) {
+		t.Fatalf("search after close err = %v, want errTableStoreClosed", err)
+	}
+}
+
+func TestModelCloseCancelsSearchAndCleansUp(t *testing.T) {
+	t.Run("running search", func(t *testing.T) {
+		m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
+		cmd := runSearch(t, m, "x")
+		if cmd == nil {
+			t.Fatal("search returned nil command")
+		}
+		if !m.searchRunning {
+			t.Fatal("searchRunning not set before close")
+		}
+		m.close()
+		if !m.closed {
+			t.Fatal("model not marked closed")
+		}
+		if m.hits != nil {
+			t.Fatalf("hits = %v, want nil after close", m.hits)
+		}
+		if m.searchRunning {
+			t.Fatal("searchRunning still true after close")
+		}
+		if res := m.store.scan(1); !errors.Is(res.Err, errTableStoreClosed) {
+			t.Fatalf("store scan err = %v, want errTableStoreClosed", res.Err)
+		}
+		m.close()
+	})
+	t.Run("active hits", func(t *testing.T) {
+		m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
+		cmd := runSearch(t, m, "x")
+		if cmd == nil {
+			t.Fatal("search returned nil command")
+		}
+		drainCommands(t, m, cmd)
+		if m.hits == nil {
+			t.Fatal("expected active hits before close")
+		}
+		m.close()
+		if !m.closed {
+			t.Fatal("model not marked closed")
+		}
+		if m.hits != nil {
+			t.Fatalf("hits = %v, want nil after close", m.hits)
+		}
+		m.close()
+	})
+}
+
+func TestStdinSearchAfterEOF(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("a,b\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&b, "row%d,x\n", i)
+	}
+	m := newModelWithLimits("", "<stdin>", ',', false, defaultLimits())
+	t.Cleanup(m.close)
+	m.stdin = strings.NewReader(b.String())
+	m.termW, m.termH = 40, 10
+	msg := m.Init()()
+	opened, ok := msg.(openedMsg)
+	if !ok {
+		t.Fatalf("Init msg = %T, want openedMsg", msg)
+	}
+	if opened.err != nil || opened.res.Err != nil {
+		t.Fatalf("open err = %v scan err = %v", opened.err, opened.res.Err)
+	}
+	_, next := m.Update(opened)
+	drainCommands(t, m, next)
+	if m.meta.Indexing || m.meta.Rows != 300 {
+		t.Fatalf("final meta = %+v, want done with 300 rows", m.meta)
+	}
+	if !m.store.isStdin || !m.store.done {
+		t.Fatalf("store isStdin=%v done=%v, want spooled complete stdin store", m.store.isStdin, m.store.done)
+	}
+	cmd := runSearch(t, m, "row127")
+	if cmd == nil {
+		t.Fatal("search returned nil command")
+	}
+	drainCommands(t, m, cmd)
+	if m.hitCount != 1 || m.hits == nil || m.hits.count() != 1 {
+		t.Fatalf("hit count = %d (hits=%v), want 1", m.hitCount, m.hits)
+	}
+	if m.row != 127 || m.col != 0 {
+		t.Fatalf("cursor after search = (%d,%d), want (127,0)", m.row, m.col)
 	}
 }
 
