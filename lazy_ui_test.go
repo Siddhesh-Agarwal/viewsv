@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -420,11 +422,11 @@ func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
 		t.Fatalf("search msg = %T, want searchedMsg", msg)
 	}
 	_, next := m.Update(msg)
-	if m.hits == nil || m.hits.inMemory() {
+	if m.hits == nil || m.hits.inMemory() || !m.hitsSpilled {
 		t.Fatal("expected spilled hit list")
 	}
-	if m.hits.count() != 3 {
-		t.Fatalf("hit count = %d, want 3", m.hits.count())
+	if m.hitCount != 3 || m.hits.count() != 3 {
+		t.Fatalf("hit count = %d (cached %d), want 3", m.hits.count(), m.hitCount)
 	}
 	if !strings.Contains(m.statusText(), "3 matches") {
 		t.Fatalf("status = %q, want 3 matches", m.statusText())
@@ -470,18 +472,24 @@ func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
 
 	oldHits := m.hits
 	cmd = runSearch(t, m, "gamma")
-	if m.hits != nil {
-		t.Fatal("old hits not cleared when starting new search")
+	if m.hits != nil || m.hitCount != 0 || m.hitsSpilled {
+		t.Fatal("old hits metadata not cleared when starting new search")
 	}
-	if _, err := oldHits.flagsForRows(0, 10); err == nil {
-		t.Fatal("old hit list not closed when starting new search")
+	if _, err := oldHits.flagsForRows(0, 10); err != nil {
+		t.Fatalf("old hit list closed synchronously on UI goroutine: %v", err)
 	}
 	if m.isMatch(Pos{Row: 0, Col: 1}) {
 		t.Fatal("old match highlight still present before new result")
 	}
+	if cmd == nil {
+		t.Fatal("new search returned no command")
+	}
 	drainCommands(t, m, cmd)
-	if m.hits == nil || m.hits.count() != 1 {
-		t.Fatalf("new search hits = %v, want count 1", m.hits)
+	if _, err := oldHits.flagsForRows(0, 10); err == nil {
+		t.Fatal("old hit list not closed by cleanup command")
+	}
+	if m.hits == nil || m.hitCount != 1 {
+		t.Fatalf("new search metadata: hits=%v count=%d, want 1", m.hits, m.hitCount)
 	}
 	if m.row != 1 || m.col != 1 {
 		t.Fatalf("cursor after new search = (%d,%d), want (1,1)", m.row, m.col)
@@ -489,4 +497,180 @@ func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
 	if !m.isMatch(Pos{Row: 1, Col: 1}) || m.isMatch(Pos{Row: 0, Col: 1}) {
 		t.Fatal("highlights not replaced by new search")
 	}
+}
+
+func TestLazyModelSearchErrorHitCleanupOffUI(t *testing.T) {
+	m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
+	hits := newHitList(16)
+	if err := hits.append(Pos{Row: 0, Col: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hits.append(Pos{Row: 1, Col: 1}); err != nil {
+		t.Fatal(err)
+	}
+	m.query = "x"
+	m.searchSeq++
+	m.searchRunning = true
+	_, cleanup := m.Update(searchedMsg{seq: m.searchSeq, query: "x", hits: hits, err: errors.New("search boom")})
+	if cleanup == nil {
+		t.Fatal("search error with hits did not return cleanup command")
+	}
+	if _, err := hits.flagsForRows(0, 10); err != nil {
+		t.Fatalf("error hits closed synchronously on UI goroutine: %v", err)
+	}
+	drainCommands(t, m, cleanup)
+	if _, err := hits.flagsForRows(0, 10); err == nil {
+		t.Fatal("cleanup command did not close error hits")
+	}
+}
+
+func TestLazyModelMetadataReadableDuringBlockedSpilledLookup(t *testing.T) {
+	lim := defaultLimits()
+	lim.hitMemBytes = 16
+	csv := "id,name\n1,alpha beta\n2,gamma\n3,beta alpha\n4,BETA\n"
+	m := newLoadedModel(t, csv, ',', false, 60, 12, lim)
+	cmd := runSearch(t, m, "beta")
+	if cmd == nil {
+		t.Fatal("search returned nil command")
+	}
+	msg := cmd()
+	if _, ok := msg.(searchedMsg); !ok {
+		t.Fatalf("search msg = %T, want searchedMsg", msg)
+	}
+	_, next := m.Update(msg)
+	if m.hits == nil || !m.hitsSpilled || m.hitCount != 3 {
+		t.Fatalf("metadata: hits=%v spilled=%v count=%d", m.hits, m.hitsSpilled, m.hitCount)
+	}
+	drainCommands(t, m, next)
+	if m.matchPending {
+		t.Fatal("matchPending still true after first match")
+	}
+
+	// Simulate a long ReadAt-backed lookup holding hitList.mu.
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	unlocked := make(chan struct{})
+	go func() {
+		m.hits.mu.Lock()
+		close(locked)
+		<-release
+		m.hits.mu.Unlock()
+		close(unlocked)
+	}()
+	<-locked
+
+	type result struct {
+		status   string
+		view     string
+		pending  bool
+		keyCmd   tea.Cmd
+		flagsCmd tea.Cmd
+	}
+	done := make(chan result, 1)
+	go func() {
+		status := m.statusText()
+		view := ansi.Strip(m.View())
+		_, keyCmd := m.Update(keyMsg("n"))
+		pending := m.matchPending
+		flagsCmd := m.ensureFlagsCmd()
+		done <- result{status: status, view: view, pending: pending, keyCmd: keyCmd, flagsCmd: flagsCmd}
+	}()
+
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-unlocked
+		t.Fatal("View/Update blocked on hitList mutex during spilled lookup")
+	}
+	close(release)
+	<-unlocked
+
+	if !strings.Contains(got.status, "3 matches") {
+		t.Fatalf("status = %q, want 3 matches", got.status)
+	}
+	if !strings.Contains(got.view, "3 matches") {
+		t.Fatalf("view missing status match count:\n%s", got.view)
+	}
+	if !got.pending || got.keyCmd == nil {
+		t.Fatalf("n key: pending=%v cmd=%v, want scheduled spilled match", got.pending, got.keyCmd == nil)
+	}
+	if got.flagsCmd != nil {
+		t.Fatal("ensureFlagsCmd returned a command while all visible blocks were flagged")
+	}
+}
+
+func TestFinishModelClosesResourcesOnErrorExit(t *testing.T) {
+	setup := func(t *testing.T) (*Model, *hitList) {
+		t.Helper()
+		m := newModelWithLimits("", "t.csv", ',', false, defaultLimits())
+		m.stdin = strings.NewReader("a,b\n1,2\n")
+		msg := m.Init()()
+		opened, ok := msg.(openedMsg)
+		if !ok || opened.err != nil {
+			t.Fatalf("Init msg = %#v (ok=%v)", msg, ok)
+		}
+		m.Update(opened)
+		hits := newHitList(16)
+		if err := hits.append(Pos{Row: 0, Col: 0}); err != nil {
+			t.Fatal(err)
+		}
+		if err := hits.append(Pos{Row: 1, Col: 1}); err != nil {
+			t.Fatal(err)
+		}
+		m.hits = hits
+		m.hitCount = 2
+		m.hitsSpilled = true
+		return m, hits
+	}
+	checkClosed := func(t *testing.T, m *Model, hits *hitList) {
+		t.Helper()
+		if !m.closed {
+			t.Fatal("model not marked closed")
+		}
+		if res := m.store.scan(1); !errors.Is(res.Err, errTableStoreClosed) {
+			t.Fatalf("store scan err = %v, want errTableStoreClosed", res.Err)
+		}
+		if _, err := hits.flagsForRows(0, 10); err == nil {
+			t.Fatal("hit spill file not closed")
+		}
+	}
+	t.Run("program run error", func(t *testing.T) {
+		m, hits := setup(t)
+		var stderr bytes.Buffer
+		code := finishModel(m, m, errors.New("run boom"), &stderr)
+		if code != 1 {
+			t.Fatalf("code = %d, want 1", code)
+		}
+		checkClosed(t, m, hits)
+		if !strings.Contains(stderr.String(), "run boom") {
+			t.Fatalf("stderr = %q, want run error", stderr.String())
+		}
+	})
+	t.Run("model load error", func(t *testing.T) {
+		m, hits := setup(t)
+		m.loadErr = errors.New("scan boom")
+		var stderr bytes.Buffer
+		code := finishModel(m, m, nil, &stderr)
+		if code != 1 {
+			t.Fatalf("code = %d, want 1", code)
+		}
+		checkClosed(t, m, hits)
+		if !strings.Contains(stderr.String(), "scan boom") {
+			t.Fatalf("stderr = %q, want load error", stderr.String())
+		}
+	})
+	t.Run("clean exit", func(t *testing.T) {
+		m, hits := setup(t)
+		var stderr bytes.Buffer
+		code := finishModel(m, m, nil, &stderr)
+		if code != 0 {
+			t.Fatalf("code = %d, want 0", code)
+		}
+		checkClosed(t, m, hits)
+		if stderr.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", stderr.String())
+		}
+	})
 }

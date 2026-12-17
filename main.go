@@ -100,6 +100,21 @@ func parseArgs(args []string) (options, error) {
 	return opts, nil
 }
 
+// finishModel closes the model before main returns, including error exits, and
+// returns the process exit code for the finished run.
+func finishModel(m *Model, final tea.Model, runErr error, stderr io.Writer) int {
+	defer m.close()
+	if runErr != nil {
+		fmt.Fprintf(stderr, "viewsv: %v\n", runErr)
+		return 1
+	}
+	if fm, ok := final.(*Model); ok && fm.loadErr != nil {
+		fmt.Fprintf(stderr, "viewsv: %v\n", fm.loadErr)
+		return 1
+	}
+	return 0
+}
+
 func main() {
 	opts, err := parseArgs(os.Args[1:])
 	if err != nil {
@@ -144,12 +159,7 @@ func main() {
 	defer m.close()
 	p := tea.NewProgram(m, progOpts...)
 	final, err := p.Run()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "viewsv: %v\n", err)
-		os.Exit(1)
-	}
-	if fm, ok := final.(*Model); ok && fm.loadErr != nil {
-		fmt.Fprintf(os.Stderr, "viewsv: %v\n", fm.loadErr)
-		os.Exit(1)
+	if code := finishModel(m, final, err, os.Stderr); code != 0 {
+		os.Exit(code)
 	}
 }

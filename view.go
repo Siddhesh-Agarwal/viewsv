@@ -274,7 +274,7 @@ func (m *Model) statusText() string {
 		default:
 			n := 0
 			if m.hits != nil {
-				n = m.hits.count()
+				n = m.hitCount
 			}
 			parts = append(parts, fmt.Sprintf("/%s  %s", sanitize(m.query), matchCountText(n)))
 		}

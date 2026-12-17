@@ -344,13 +344,25 @@ func TestSearchInteraction(t *testing.T) {
 		t.Errorf("esc during typing disturbed active search: searching=%v query=%q hits=%v", m.searching, m.query, m.hits)
 	}
 
-	// Esc in normal mode clears the search.
-	m.handleKey(keyMsg("esc"))
-	if m.query != "" || m.hits != nil || m.searchRunning {
-		t.Errorf("after clear: query=%q hits=%v running=%v", m.query, m.hits, m.searchRunning)
+	// Esc in normal mode clears the search; hit-list cleanup runs off the UI
+	// goroutine via the returned command.
+	oldHits := m.hits
+	cleanup := m.handleKey(keyMsg("esc"))
+	if m.query != "" || m.hits != nil || m.hitCount != 0 || m.hitsSpilled || m.searchRunning {
+		t.Errorf("after clear: query=%q hits=%v count=%d spilled=%v running=%v", m.query, m.hits, m.hitCount, m.hitsSpilled, m.searchRunning)
 	}
 	if m.isMatch(wantHits[0]) {
 		t.Error("after clear: match highlight still active")
+	}
+	if cleanup == nil {
+		t.Fatal("clearing an active search returned no cleanup command")
+	}
+	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err != nil {
+		t.Fatalf("old hits closed synchronously on UI goroutine: %v", err)
+	}
+	cleanup()
+	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err == nil {
+		t.Fatal("cleanup command did not close old hits")
 	}
 	if strings.Contains(m.statusText(), "matches") {
 		t.Errorf("status after clear = %q, should not mention matches", m.statusText())
@@ -396,12 +408,20 @@ func TestEmptyQueryClearsSearch(t *testing.T) {
 	if m.hits == nil || m.hits.count() != 1 {
 		t.Fatalf("setup hits = %v", m.hits)
 	}
+	oldHits := m.hits
 	cmd = runSearch(t, m, "")
-	if cmd != nil {
-		t.Errorf("empty query returned a command")
-	}
-	if m.query != "" || m.hits != nil || m.searchRunning {
+	if m.query != "" || m.hits != nil || m.hitCount != 0 || m.hitsSpilled || m.searchRunning {
 		t.Errorf("empty query did not clear search: query=%q hits=%v running=%v", m.query, m.hits, m.searchRunning)
+	}
+	if cmd == nil {
+		t.Fatal("empty query with active hits returned no cleanup command")
+	}
+	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err != nil {
+		t.Fatalf("old hits closed synchronously on UI goroutine: %v", err)
+	}
+	cmd()
+	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err == nil {
+		t.Fatal("cleanup command did not close old hits")
 	}
 }
 
@@ -426,16 +446,23 @@ func TestStaleSearchResultsIgnored(t *testing.T) {
 	}
 
 	// First result arrives after the second search was started.
-	m.Update(msg1)
+	_, cleanup := m.Update(msg1)
 	if !m.searchRunning || m.query != "bar" || m.hits != nil {
 		t.Fatalf("stale result was applied: running=%v query=%q hits=%v", m.searchRunning, m.query, m.hits)
 	}
+	if cleanup == nil {
+		t.Fatal("stale searchedMsg returned no cleanup command")
+	}
+	if _, _, err := msg1.hits.firstFrom(0, 0); err != nil {
+		t.Fatalf("stale hits closed synchronously on UI goroutine: %v", err)
+	}
+	cleanup()
 	if _, _, err := msg1.hits.firstFrom(0, 0); err == nil {
-		t.Fatal("stale result's hit list was not closed")
+		t.Fatal("cleanup command did not close stale hit list")
 	}
 	m.Update(cmd2())
-	if m.searchRunning || m.hits == nil || m.hits.count() != 1 {
-		t.Fatalf("current result not applied: running=%v hits=%v", m.searchRunning, m.hits)
+	if m.searchRunning || m.hits == nil || m.hits.count() != 1 || m.hitCount != 1 || m.hitsSpilled {
+		t.Fatalf("current result not applied: running=%v hits=%v count=%d spilled=%v", m.searchRunning, m.hits, m.hitCount, m.hitsSpilled)
 	}
 	if !m.isMatch(Pos{Row: 0, Col: 1}) {
 		t.Fatal("current result highlight missing")
@@ -443,7 +470,9 @@ func TestStaleSearchResultsIgnored(t *testing.T) {
 
 	// Clear while a search is in flight: the late result must be ignored.
 	cmd3 := runSearch(t, m, "foo")
-	m.handleKey(keyMsg("esc"))
+	if clearCmd := m.handleKey(keyMsg("esc")); clearCmd != nil {
+		clearCmd()
+	}
 	msg3 := cmd3()
 	if sm, ok := msg3.(searchedMsg); ok && sm.hits != nil {
 		m.Update(msg3)
