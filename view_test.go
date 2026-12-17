@@ -13,15 +13,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func viewModelFromCSV(t *testing.T, csv string, w, h int) *Model {
-	t.Helper()
-	g, err := parseCSV([]byte(csv), ',', false)
-	if err != nil {
-		t.Fatalf("parseCSV: %v", err)
-	}
-	return makeSearchModel(g, w, h)
-}
-
 func assertScreen(t *testing.T, out string, w, h int) []string {
 	t.Helper()
 	lines := strings.Split(out, "\n")
@@ -69,7 +60,7 @@ func TestTableViewInvariantsAndEscaping(t *testing.T) {
 		"Alice,\"hello, world\"," + long + "\n" +
 		"Bob,東京,\"line1\nline2\"\n" +
 		"Carol,ctrl\x01esc\x1b,ok\n"
-	m := viewModelFromCSV(t, csv, 100, 10)
+	m := newLoadedModel(t, csv, ',', false, 100, 10, defaultLimits())
 
 	out := m.View()
 	lines := assertScreen(t, out, 100, 10)
@@ -120,7 +111,7 @@ func TestViewRendersOnlyVisibleWindow(t *testing.T) {
 		}
 		b.WriteByte('\n')
 	}
-	m := viewModelFromCSV(t, b.String(), 40, 8)
+	m := newLoadedModel(t, b.String(), ',', false, 40, 8, defaultLimits())
 
 	plain := ansi.Strip(m.View())
 	if !strings.Contains(plain, "r1c1") || !strings.Contains(plain, "col1") {
@@ -153,7 +144,7 @@ func TestViewRendersOnlyVisibleWindow(t *testing.T) {
 }
 
 func TestEmptyAndHeaderOnlyViews(t *testing.T) {
-	empty := viewModelFromCSV(t, "", 50, 8)
+	empty := newLoadedModel(t, "", ',', false, 50, 8, defaultLimits())
 	out := empty.View()
 	lines := assertScreen(t, out, 50, 8)
 	plain := ansi.Strip(out)
@@ -164,7 +155,7 @@ func TestEmptyAndHeaderOnlyViews(t *testing.T) {
 		t.Errorf("empty status = %q", ansi.Strip(lines[len(lines)-1]))
 	}
 
-	headerOnly := viewModelFromCSV(t, "a,b\n", 50, 8)
+	headerOnly := newLoadedModel(t, "a,b\n", ',', false, 50, 8, defaultLimits())
 	out = headerOnly.View()
 	lines = assertScreen(t, out, 50, 8)
 	plain = ansi.Strip(out)
@@ -172,9 +163,7 @@ func TestEmptyAndHeaderOnlyViews(t *testing.T) {
 		t.Errorf("header-only view:\n%s", plain)
 	}
 
-	noHeader := viewModelFromCSV(t, "1,2\n3,4\n", 50, 8)
-	noHeader.grid.HasHeader = false
-	noHeader.grid.Header = columnLabels(noHeader.grid.Cols)
+	noHeader := newLoadedModel(t, "1,2\n3,4\n", ',', true, 50, 8, defaultLimits())
 	plain = ansi.Strip(noHeader.View())
 	if !strings.Contains(ansi.Strip(strings.Split(plain, "\n")[0]), "A") ||
 		!strings.Contains(ansi.Strip(strings.Split(plain, "\n")[0]), "B") {
@@ -191,7 +180,7 @@ func TestLoadingAndErrorViews(t *testing.T) {
 		t.Errorf("loading view = %q", ansi.Strip(out))
 	}
 
-	m := makeSearchModel(&Grid{Header: []string{}, Rows: [][]string{}, Cols: 0}, 40, 10)
+	m := newLoadedModel(t, "", ',', false, 40, 10, defaultLimits())
 	m.loadErr = errors.New("open missing.csv: no such file or directory")
 	out = m.View()
 	assertScreen(t, out, 40, 10)
@@ -205,7 +194,7 @@ func TestLoadingAndErrorViews(t *testing.T) {
 }
 
 func TestSmallAndNarrowTerminals(t *testing.T) {
-	m := viewModelFromCSV(t, "name,note\nAlice,"+strings.Repeat("x", 100)+"\n", 10, 4)
+	m := newLoadedModel(t, "name,note\nAlice,"+strings.Repeat("x", 100)+"\n", ',', false, 10, 4, defaultLimits())
 	out := m.View()
 	if strings.Contains(out, "\n") {
 		t.Errorf("too-small terminal should render a single line, got %q", out)
@@ -257,7 +246,7 @@ func TestViewInvariantsAcrossSizesPositionsAndOverlays(t *testing.T) {
 	sizes := [][2]int{{20, 5}, {20, 6}, {20, 7}, {20, 24}, {21, 9}, {33, 10}, {41, 13}, {60, 20}, {100, 30}, {160, 50}}
 	positions := [][2]int{{0, 0}, {59, 2}, {60, 2}, {119, 11}, {60, 11}, {119, 0}, {0, 11}}
 	for _, sz := range sizes {
-		m := makeSearchModel(g, sz[0], sz[1])
+		m := makeSearchModel(t, g, sz[0], sz[1])
 		for _, p := range positions {
 			m.moveTo(p[0], p[1])
 			assertScreen(t, m.View(), sz[0], sz[1])
@@ -286,7 +275,7 @@ func TestViewInvariantsAcrossSizesPositionsAndOverlays(t *testing.T) {
 }
 
 func TestWindowSizeMsgUpdatesViewport(t *testing.T) {
-	m := viewModelFromCSV(t, "a,b,c,d,e,f\n1,2,3,4,5,6\n7,8,9,10,11,12\n", 80, 24)
+	m := newLoadedModel(t, "a,b,c,d,e,f\n1,2,3,4,5,6\n7,8,9,10,11,12\n", ',', false, 80, 24, defaultLimits())
 	m.moveTo(1, 5)
 	m.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
 	if m.termW != 20 || m.termH != 6 {

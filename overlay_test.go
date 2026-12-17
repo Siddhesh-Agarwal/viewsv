@@ -14,7 +14,7 @@ func TestCellPopupShowsFullValueAndScrolls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := makeSearchModel(g, 30, 8)
+	m := makeSearchModel(t, g, 30, 8)
 	m.moveTo(0, 1)
 
 	m.handleKey(keyMsg("enter"))
@@ -83,12 +83,12 @@ func TestCellPopupShowsFullValueAndScrolls(t *testing.T) {
 }
 
 func TestCellPopupOnEmptyAndHeaderOnlyGrids(t *testing.T) {
-	empty := viewModelFromCSV(t, "", 40, 10)
+	empty := newLoadedModel(t, "", ',', false, 40, 10, defaultLimits())
 	empty.handleKey(keyMsg("enter"))
 	if empty.showCell {
 		t.Error("popup opened on empty file")
 	}
-	headerOnly := viewModelFromCSV(t, "a,b\n", 40, 10)
+	headerOnly := newLoadedModel(t, "a,b\n", ',', false, 40, 10, defaultLimits())
 	headerOnly.handleKey(keyMsg("enter"))
 	if headerOnly.showCell {
 		t.Error("popup opened with no data rows")
@@ -103,7 +103,7 @@ func TestCellPopupSizesAndResize(t *testing.T) {
 	}
 	sizes := [][2]int{{20, 5}, {20, 6}, {20, 7}, {20, 24}, {30, 8}, {60, 12}, {100, 30}}
 	for _, sz := range sizes {
-		m := makeSearchModel(g, sz[0], sz[1])
+		m := makeSearchModel(t, g, sz[0], sz[1])
 		m.moveTo(0, 1)
 		m.handleKey(keyMsg("enter"))
 		if !m.showCell {
@@ -118,7 +118,7 @@ func TestCellPopupSizesAndResize(t *testing.T) {
 	}
 
 	// Shrinking while scrolled clamps the scroll offset.
-	m := makeSearchModel(g, 60, 12)
+	m := makeSearchModel(t, g, 60, 12)
 	m.moveTo(0, 1)
 	m.handleKey(keyMsg("enter"))
 	m.handleKey(keyMsg("G"))
@@ -131,7 +131,7 @@ func TestCellPopupSizesAndResize(t *testing.T) {
 }
 
 func TestHelpOverlay(t *testing.T) {
-	m := viewModelFromCSV(t, "a,b\n1,2\n3,4\n", 60, 20)
+	m := newLoadedModel(t, "a,b\n1,2\n3,4\n", ',', false, 60, 20, defaultLimits())
 	m.handleKey(keyMsg("?"))
 	if !m.showHelp {
 		t.Fatal("? did not open help")
@@ -174,7 +174,7 @@ func TestHelpOverlay(t *testing.T) {
 }
 
 func TestHelpScrollsOnSmallTerminal(t *testing.T) {
-	m := viewModelFromCSV(t, "a,b\n1,2\n", 60, 12)
+	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 60, 12, defaultLimits())
 	m.handleKey(keyMsg("?"))
 	if !m.showHelp {
 		t.Fatal("help did not open")
@@ -228,7 +228,7 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 }
 
 func TestHelpOverlaySizes(t *testing.T) {
-	m := viewModelFromCSV(t, "a,b\n1,2\n", 60, 20)
+	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 60, 20, defaultLimits())
 	m.handleKey(keyMsg("?"))
 	sizes := [][2]int{{20, 5}, {20, 6}, {20, 7}, {20, 12}, {20, 24}, {40, 10}, {80, 24}, {120, 40}}
 	for _, sz := range sizes {
@@ -238,11 +238,11 @@ func TestHelpOverlaySizes(t *testing.T) {
 }
 
 func TestHelpKeepsSearchState(t *testing.T) {
-	m := viewModelFromCSV(t, "a,b\nfoo,bar\n", 60, 12)
+	m := newLoadedModel(t, "a,b\nfoo,bar\n", ',', false, 60, 12, defaultLimits())
 	cmd := runSearch(t, m, "foo")
 	m.Update(cmd())
-	if len(m.matches) != 1 {
-		t.Fatalf("setup matches = %v", m.matches)
+	if m.hits == nil || m.hits.count() != 1 {
+		t.Fatalf("setup hits = %v", m.hits)
 	}
 	m.handleKey(keyMsg("?"))
 	if !m.showHelp {
@@ -252,8 +252,8 @@ func TestHelpKeepsSearchState(t *testing.T) {
 	if m.showHelp {
 		t.Error("help still open")
 	}
-	if m.query != "foo" || len(m.matches) != 1 {
-		t.Errorf("closing help cleared search: query=%q matches=%v", m.query, m.matches)
+	if m.query != "foo" || m.hits == nil || m.hits.count() != 1 {
+		t.Errorf("closing help cleared search: query=%q hits=%v", m.query, m.hits)
 	}
 	if !strings.Contains(m.statusText(), "1 match") || strings.Contains(m.statusText(), "1 matches") {
 		t.Errorf("status = %q, want singular match label", m.statusText())
@@ -261,7 +261,7 @@ func TestHelpKeepsSearchState(t *testing.T) {
 }
 
 func TestQuitWhilePopupOpen(t *testing.T) {
-	m := viewModelFromCSV(t, "a,b\n1,2\n", 40, 10)
+	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 40, 10, defaultLimits())
 	m.handleKey(keyMsg("enter"))
 	if !m.showCell {
 		t.Fatal("popup did not open")

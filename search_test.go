@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/csv"
 	"reflect"
 	"strings"
 	"testing"
@@ -175,14 +177,62 @@ func TestMatchNavigation(t *testing.T) {
 	}
 }
 
-func makeSearchModel(g *Grid, w, h int) *Model {
-	m := newModel("", "t.csv", ',', false)
-	m.loaded = true
-	m.grid = g
-	m.widths = columnWidths(g, maxColWidth)
+func newLoadedModel(t *testing.T, csv string, delim rune, noHeader bool, w, h int, lim limits) *Model {
+	t.Helper()
+	st, err := openTable(tableOptions{
+		filename: "t.csv", delimiter: delim, noHeader: noHeader, limits: lim,
+		stdin: strings.NewReader(csv),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocks []dataBlock
+	var final tableSnapshot
+	for {
+		res := st.scan(lim.scanBatchRows)
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		blocks = append(blocks, res.Blocks...)
+		final = res.Snapshot
+		if res.Done {
+			break
+		}
+	}
+	m := newModelWithLimits("", "t.csv", delim, noHeader, lim)
+	m.store, m.loaded, m.meta = st, true, final
+	for _, b := range blocks {
+		m.cache.add(b)
+	}
 	m.termW, m.termH = w, h
 	m.syncViewport()
+	t.Cleanup(m.close)
 	return m
+}
+
+func makeSearchModel(t *testing.T, g *Grid, w, h int) *Model {
+	t.Helper()
+	var buf bytes.Buffer
+	cw := csv.NewWriter(&buf)
+	if g.HasHeader && g.Cols > 0 {
+		header := make([]string, g.Cols)
+		copy(header, g.Header)
+		if err := cw.Write(header); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range g.Rows {
+		rec := make([]string, g.Cols)
+		copy(rec, row)
+		if err := cw.Write(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		t.Fatal(err)
+	}
+	return newLoadedModel(t, buf.String(), ',', !g.HasHeader, w, h, defaultLimits())
 }
 
 func runSearch(t *testing.T, m *Model, query string) tea.Cmd {
@@ -207,7 +257,7 @@ func TestSearchInteraction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := makeSearchModel(g, 60, 12)
+	m := makeSearchModel(t, g, 60, 12)
 
 	// Typing q inside search must enter text, not quit.
 	m.handleKey(keyMsg("/"))
@@ -240,15 +290,22 @@ func TestSearchInteraction(t *testing.T) {
 		t.Error("search still marked running after result")
 	}
 	wantHits := []Pos{{0, 1}, {2, 1}, {3, 1}}
-	if !reflect.DeepEqual(m.matches, wantHits) {
-		t.Fatalf("matches = %v, want %v", m.matches, wantHits)
+	if m.hits == nil || m.hits.count() != len(wantHits) {
+		t.Fatalf("hits = %v, want count %d", m.hits, len(wantHits))
 	}
-	if len(m.matchSet) != len(wantHits) {
-		t.Fatalf("matchSet size = %d, want %d", len(m.matchSet), len(wantHits))
+	flags, err := m.hits.flagsForRows(0, m.meta.Rows+1)
+	if err != nil {
+		t.Fatalf("flagsForRows: %v", err)
+	}
+	if len(flags) != len(wantHits) {
+		t.Fatalf("flags size = %d, want %d", len(flags), len(wantHits))
 	}
 	for _, p := range wantHits {
-		if _, ok := m.matchSet[p]; !ok {
-			t.Errorf("matchSet missing %v", p)
+		if _, ok := flags[p]; !ok {
+			t.Errorf("flags missing %v", p)
+		}
+		if !m.isMatch(p) {
+			t.Errorf("isMatch(%v) = false", p)
 		}
 	}
 	if m.row != 0 || m.col != 1 {
@@ -283,14 +340,17 @@ func TestSearchInteraction(t *testing.T) {
 	m.handleKey(keyMsg("/"))
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("zzz")})
 	m.handleKey(keyMsg("esc"))
-	if m.searching || m.query != "beta" || len(m.matches) != len(wantHits) {
-		t.Errorf("esc during typing disturbed active search: searching=%v query=%q matches=%v", m.searching, m.query, m.matches)
+	if m.searching || m.query != "beta" || m.hits == nil || m.hits.count() != len(wantHits) {
+		t.Errorf("esc during typing disturbed active search: searching=%v query=%q hits=%v", m.searching, m.query, m.hits)
 	}
 
 	// Esc in normal mode clears the search.
 	m.handleKey(keyMsg("esc"))
-	if m.query != "" || len(m.matches) != 0 || len(m.matchSet) != 0 || m.searchRunning {
-		t.Errorf("after clear: query=%q matches=%v matchSet=%v running=%v", m.query, m.matches, m.matchSet, m.searchRunning)
+	if m.query != "" || m.hits != nil || m.searchRunning {
+		t.Errorf("after clear: query=%q hits=%v running=%v", m.query, m.hits, m.searchRunning)
+	}
+	if m.isMatch(wantHits[0]) {
+		t.Error("after clear: match highlight still active")
 	}
 	if strings.Contains(m.statusText(), "matches") {
 		t.Errorf("status after clear = %q, should not mention matches", m.statusText())
@@ -308,15 +368,17 @@ func TestCaseSensitiveSearchThroughUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := makeSearchModel(g, 60, 12)
+	m := makeSearchModel(t, g, 60, 12)
 	cmd := runSearch(t, m, "BETA")
 	if cmd == nil {
 		t.Fatal("no search command")
 	}
 	m.Update(cmd())
-	want := []Pos{{1, 1}}
-	if !reflect.DeepEqual(m.matches, want) {
-		t.Fatalf("matches = %v, want %v", m.matches, want)
+	if m.hits == nil || m.hits.count() != 1 {
+		t.Fatalf("hits = %v, want count 1", m.hits)
+	}
+	if !m.isMatch(Pos{Row: 1, Col: 1}) {
+		t.Error("hit at (1,1) not highlighted")
 	}
 	if m.row != 1 || m.col != 1 {
 		t.Errorf("cursor = (%d,%d), want (1,1)", m.row, m.col)
@@ -328,18 +390,18 @@ func TestEmptyQueryClearsSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := makeSearchModel(g, 60, 12)
+	m := makeSearchModel(t, g, 60, 12)
 	cmd := runSearch(t, m, "x")
 	m.Update(cmd())
-	if len(m.matches) != 1 {
-		t.Fatalf("setup matches = %v", m.matches)
+	if m.hits == nil || m.hits.count() != 1 {
+		t.Fatalf("setup hits = %v", m.hits)
 	}
 	cmd = runSearch(t, m, "")
 	if cmd != nil {
 		t.Errorf("empty query returned a command")
 	}
-	if m.query != "" || len(m.matches) != 0 || m.searchRunning {
-		t.Errorf("empty query did not clear search: query=%q matches=%v running=%v", m.query, m.matches, m.searchRunning)
+	if m.query != "" || m.hits != nil || m.searchRunning {
+		t.Errorf("empty query did not clear search: query=%q hits=%v running=%v", m.query, m.hits, m.searchRunning)
 	}
 }
 
@@ -348,30 +410,51 @@ func TestStaleSearchResultsIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := makeSearchModel(g, 60, 12)
+	m := makeSearchModel(t, g, 60, 12)
 
 	cmd1 := runSearch(t, m, "foo")
+	if cmd1 == nil {
+		t.Fatal("expected first search to return a command")
+	}
+	msg1, ok := cmd1().(searchedMsg)
+	if !ok || msg1.hits == nil {
+		t.Fatalf("first search result = %#v, want searchedMsg with hits", msg1)
+	}
 	cmd2 := runSearch(t, m, "bar")
-	if cmd1 == nil || cmd2 == nil {
-		t.Fatal("expected both searches to return commands")
+	if cmd2 == nil {
+		t.Fatal("expected second search to return a command")
 	}
 
 	// First result arrives after the second search was started.
-	m.Update(cmd1())
-	if !m.searchRunning || m.query != "bar" || len(m.matches) != 0 {
-		t.Fatalf("stale result was applied: running=%v query=%q matches=%v", m.searchRunning, m.query, m.matches)
+	m.Update(msg1)
+	if !m.searchRunning || m.query != "bar" || m.hits != nil {
+		t.Fatalf("stale result was applied: running=%v query=%q hits=%v", m.searchRunning, m.query, m.hits)
+	}
+	if _, _, err := msg1.hits.firstFrom(0, 0); err == nil {
+		t.Fatal("stale result's hit list was not closed")
 	}
 	m.Update(cmd2())
-	if m.searchRunning || !reflect.DeepEqual(m.matches, []Pos{{0, 1}}) {
-		t.Fatalf("current result not applied: running=%v matches=%v", m.searchRunning, m.matches)
+	if m.searchRunning || m.hits == nil || m.hits.count() != 1 {
+		t.Fatalf("current result not applied: running=%v hits=%v", m.searchRunning, m.hits)
+	}
+	if !m.isMatch(Pos{Row: 0, Col: 1}) {
+		t.Fatal("current result highlight missing")
 	}
 
 	// Clear while a search is in flight: the late result must be ignored.
 	cmd3 := runSearch(t, m, "foo")
 	m.handleKey(keyMsg("esc"))
-	m.Update(cmd3())
-	if m.query != "" || len(m.matches) != 0 || len(m.matchSet) != 0 || m.searchRunning {
-		t.Errorf("late result leaked after clear: query=%q matches=%v matchSet=%v running=%v", m.query, m.matches, m.matchSet, m.searchRunning)
+	msg3 := cmd3()
+	if sm, ok := msg3.(searchedMsg); ok && sm.hits != nil {
+		m.Update(msg3)
+		t.Fatal("expected canceled search to return no hits")
+	}
+	m.Update(msg3)
+	if m.query != "" || m.hits != nil || m.searchRunning {
+		t.Errorf("late result leaked after clear: query=%q hits=%v running=%v", m.query, m.hits, m.searchRunning)
+	}
+	if m.isMatch(Pos{Row: 0, Col: 1}) {
+		t.Error("late result leaked highlight after clear")
 	}
 }
 
@@ -380,12 +463,12 @@ func TestSearchZeroMatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := makeSearchModel(g, 60, 12)
+	m := makeSearchModel(t, g, 60, 12)
 	m.moveTo(0, 1)
 	cmd := runSearch(t, m, "notfound")
 	m.Update(cmd())
-	if len(m.matches) != 0 || m.searchRunning {
-		t.Fatalf("matches=%v running=%v, want none and not running", m.matches, m.searchRunning)
+	if m.hits == nil || m.hits.count() != 0 || m.searchRunning {
+		t.Fatalf("hits=%v running=%v, want empty non-nil list and not running", m.hits, m.searchRunning)
 	}
 	if m.row != 0 || m.col != 1 {
 		t.Errorf("cursor moved on zero matches: (%d,%d)", m.row, m.col)

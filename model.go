@@ -1,7 +1,8 @@
 package main
 
 import (
-	"fmt"
+	"context"
+	"errors"
 	"io"
 	"os"
 
@@ -9,27 +10,123 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-type loadedMsg struct {
-	grid   *Grid
-	widths []int
-	err    error
+type openedMsg struct {
+	store *tableStore
+	res   scanResult
+	err   error
+}
+
+func openTableCmd(opts tableOptions) tea.Cmd {
+	return func() tea.Msg {
+		st, err := openTable(opts)
+		if err != nil {
+			return openedMsg{err: err}
+		}
+		res := st.scan(opts.limits.initialScanRows)
+		return openedMsg{store: st, res: res}
+	}
+}
+
+type scannedMsg struct {
+	res scanResult
+}
+
+func scanCmd(store *tableStore, maxRows int) tea.Cmd {
+	return func() tea.Msg {
+		return scannedMsg{res: store.scan(maxRows)}
+	}
+}
+
+type blockMsg struct {
+	row   int
+	block dataBlock
+	err   error
+}
+
+func loadBlockCmd(store *tableStore, row int) tea.Cmd {
+	return func() tea.Msg {
+		b, err := store.loadBlock(row)
+		return blockMsg{row: row, block: b, err: err}
+	}
 }
 
 type searchedMsg struct {
 	seq   int
 	query string
-	hits  []Pos
+	hits  *hitList
+	err   error
 }
 
-// searchCmd scans the grid off the UI goroutine.
-func searchCmd(seq int, g *Grid, query string) tea.Cmd {
-	return func() (msg tea.Msg) {
-		defer func() {
-			if r := recover(); r != nil {
-				msg = searchedMsg{seq: seq, query: query}
-			}
-		}()
-		return searchedMsg{seq: seq, query: query, hits: searchGrid(g, query)}
+func searchCmd(ctx context.Context, seq int, store *tableStore, query string, memLimit int) tea.Cmd {
+	return func() tea.Msg {
+		hits, err := store.search(ctx, query, memLimit)
+		return searchedMsg{seq: seq, query: query, hits: hits, err: err}
+	}
+}
+
+type matchKind int
+
+const (
+	matchFirst matchKind = iota
+	matchNext
+	matchPrev
+)
+
+type matchMsg struct {
+	seq  int
+	kind matchKind
+	pos  Pos
+	ok   bool
+	err  error
+}
+
+func matchQueryCmd(hits *hitList, seq int, kind matchKind, row, col int) tea.Cmd {
+	return func() tea.Msg {
+		var (
+			pos Pos
+			ok  bool
+			err error
+		)
+		switch kind {
+		case matchFirst:
+			pos, ok, err = hits.firstFrom(row, col)
+		case matchNext:
+			pos, ok, err = hits.nextFrom(row, col)
+		case matchPrev:
+			pos, ok, err = hits.prevFrom(row, col)
+		}
+		return matchMsg{seq: seq, kind: kind, pos: pos, ok: ok, err: err}
+	}
+}
+
+type flagsMsg struct {
+	seq      int
+	startRow int
+	flags    map[Pos]struct{}
+	err      error
+}
+
+func flagsQueryCmd(hits *hitList, seq, startRow, endRow int) tea.Cmd {
+	return func() tea.Msg {
+		flags, err := hits.flagsForRows(startRow, endRow)
+		return flagsMsg{seq: seq, startRow: startRow, flags: flags, err: err}
+	}
+}
+
+func batch(cmds ...tea.Cmd) tea.Cmd {
+	viable := make([]tea.Cmd, 0, len(cmds))
+	for _, cmd := range cmds {
+		if cmd != nil {
+			viable = append(viable, cmd)
+		}
+	}
+	switch len(viable) {
+	case 0:
+		return nil
+	case 1:
+		return viable[0]
+	default:
+		return tea.Batch(viable...)
 	}
 }
 
@@ -40,12 +137,17 @@ type Model struct {
 	filename  string // display name
 	delimiter rune   // delimiter override; 0 means auto
 	noHeader  bool
+	lim       limits
+	stdin     io.Reader
 
 	// Loaded data.
-	grid    *Grid
-	widths  []int
-	loaded  bool
-	loadErr error
+	store          *tableStore
+	meta           tableSnapshot
+	loaded         bool
+	loadErr        error
+	cache          *blockCache
+	pendingLoadRow int // -1 when idle
+	closed         bool
 
 	// Terminal size.
 	termW, termH int
@@ -56,74 +158,78 @@ type Model struct {
 	leftCol  int
 
 	// Search.
-	input         textinput.Model
-	searching     bool // user is typing a query
-	query         string
-	searchRunning bool // async scan in flight
-	searchSeq     int  // invalidates stale results
-	matches       []Pos
-	matchSet      map[Pos]struct{}
+	input             textinput.Model
+	searching         bool // user is typing a query
+	query             string
+	searchRunning     bool // async scan in flight
+	searchSeq         int  // invalidates stale results
+	searchCancel      context.CancelFunc
+	hits              *hitList
+	searchErr         string
+	matchPending      bool
+	pendingFlagsStart int // -1 when idle
 
 	// Overlays.
 	showHelp   bool
 	helpScroll int
 	showCell   bool
 	cellScroll int
+	cellValue  string
 }
 
 func newModel(file, filename string, delimiter rune, noHeader bool) *Model {
+	return newModelWithLimits(file, filename, delimiter, noHeader, defaultLimits())
+}
+
+func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, lim limits) *Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.Placeholder = "search"
 	ti.PromptStyle = styleTitle
 	ti.PlaceholderStyle = styleDim
 	return &Model{
-		file:      file,
-		filename:  filename,
-		delimiter: delimiter,
-		noHeader:  noHeader,
-		input:     ti,
+		file:              file,
+		filename:          filename,
+		delimiter:         delimiter,
+		noHeader:          noHeader,
+		lim:               lim,
+		stdin:             os.Stdin,
+		cache:             newBlockCache(lim.cacheBytes),
+		pendingLoadRow:    -1,
+		pendingFlagsStart: -1,
+		input:             ti,
+	}
+}
+
+func (m *Model) tableOptions() tableOptions {
+	return tableOptions{
+		file:      m.file,
+		filename:  m.filename,
+		delimiter: m.delimiter,
+		noHeader:  m.noHeader,
+		limits:    m.lim,
+		stdin:     m.stdin,
 	}
 }
 
 func (m *Model) Init() tea.Cmd {
-	return loadCmd(m.file, m.filename, m.delimiter, m.noHeader)
+	return openTableCmd(m.tableOptions())
 }
 
-// loadCmd reads and parses the input off the UI goroutine. It reports all
-// failures as loadedMsg.err and never panics.
-func loadCmd(file, name string, override rune, noHeader bool) tea.Cmd {
-	return func() (msg tea.Msg) {
-		defer func() {
-			if r := recover(); r != nil {
-				msg = loadedMsg{err: fmt.Errorf("loading %s: %v", name, r)}
-			}
-		}()
-		var (
-			data []byte
-			err  error
-		)
-		if file != "" {
-			data, err = os.ReadFile(file)
-		} else {
-			data, err = io.ReadAll(os.Stdin)
-			if err != nil {
-				err = fmt.Errorf("reading stdin: %w", err)
-			}
-		}
-		if err != nil {
-			return loadedMsg{err: err}
-		}
-		delim := resolveDelimiter(override, file, data)
-		grid, err := parseCSV(data, delim, noHeader)
-		if err != nil {
-			return loadedMsg{err: fmt.Errorf("%s: %w", name, err)}
-		}
-		return loadedMsg{
-			grid:   grid,
-			widths: columnWidths(grid, maxColWidth),
-		}
+// close is idempotent cleanup: cancel any search, close hits and the store,
+// and drop cached blocks.
+func (m *Model) close() {
+	if m.closed {
+		return
 	}
+	m.cancelSearch()
+	if m.store != nil {
+		m.store.close()
+	}
+	if m.cache != nil {
+		m.cache.clear()
+	}
+	m.closed = true
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -142,40 +248,218 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.loaded && m.loadErr == nil {
 			m.syncViewport()
 		}
-		return m, nil
+		return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
 
-	case loadedMsg:
+	case openedMsg:
 		m.loaded = true
 		if msg.err != nil {
 			m.loadErr = msg.err
 			return m, nil
 		}
-		m.grid = msg.grid
-		m.widths = msg.widths
-		m.row, m.col = 0, 0
-		m.topRow, m.leftCol = 0, 0
-		m.syncViewport()
-		return m, nil
+		m.store = msg.store
+		m.applyScan(msg.res)
+		if msg.res.Err != nil {
+			m.loadErr = msg.res.Err
+		}
+		var cmds []tea.Cmd
+		if msg.res.Err == nil && !msg.res.Done {
+			cmds = append(cmds, scanCmd(m.store, m.lim.scanBatchRows))
+		}
+		cmds = append(cmds, m.ensureLoadCmd(), m.ensureFlagsCmd())
+		return m, batch(cmds...)
+
+	case scannedMsg:
+		m.applyScan(msg.res)
+		if msg.res.Err != nil {
+			m.loadErr = msg.res.Err
+		}
+		var cmds []tea.Cmd
+		if msg.res.Err == nil && !msg.res.Done {
+			cmds = append(cmds, scanCmd(m.store, m.lim.scanBatchRows))
+		}
+		cmds = append(cmds, m.ensureLoadCmd(), m.ensureFlagsCmd())
+		return m, batch(cmds...)
+
+	case blockMsg:
+		m.pendingLoadRow = -1
+		if msg.err != nil {
+			m.loadErr = msg.err
+			return m, nil
+		}
+		cb := m.cache.add(msg.block)
+		if m.hits != nil && m.hits.inMemory() {
+			start := cb.Ref.StartRow
+			flags, err := m.hits.flagsForRows(start, start+cb.Ref.Rows)
+			if err != nil {
+				m.searchErr = err.Error()
+			} else {
+				m.cache.setFlags(start, m.searchSeq, flags)
+			}
+		}
+		return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
+
+	case flagsMsg:
+		if msg.seq != m.searchSeq {
+			return m, nil
+		}
+		m.pendingFlagsStart = -1
+		if msg.err != nil {
+			m.searchErr = msg.err.Error()
+			return m, nil
+		}
+		m.cache.setFlags(msg.startRow, msg.seq, msg.flags)
+		return m, m.ensureFlagsCmd()
 
 	case searchedMsg:
 		if msg.seq != m.searchSeq || msg.query != m.query {
-			return m, nil // stale result
+			if msg.hits != nil {
+				msg.hits.close()
+			}
+			return m, nil
 		}
 		m.searchRunning = false
-		m.matches = msg.hits
-		m.matchSet = make(map[Pos]struct{}, len(msg.hits))
-		for _, p := range msg.hits {
-			m.matchSet[p] = struct{}{}
+		if msg.err != nil {
+			if !errors.Is(msg.err, context.Canceled) {
+				m.searchErr = msg.err.Error()
+			}
+			if msg.hits != nil {
+				msg.hits.close()
+			}
+			return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
 		}
-		if p, ok := firstMatchFrom(m.matches, m.row, m.col); ok && !m.showCell && !m.showHelp && !m.searching {
-			m.moveTo(p.Row, p.Col)
+		m.hits = msg.hits
+		m.searchErr = ""
+		if m.hits == nil || m.hits.count() == 0 {
+			return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
 		}
-		return m, nil
+		if m.hits.inMemory() {
+			for _, cb := range m.cache.allBlocks() {
+				start := cb.Ref.StartRow
+				flags, err := m.hits.flagsForRows(start, start+cb.Ref.Rows)
+				if err != nil {
+					m.searchErr = err.Error()
+					break
+				}
+				m.cache.setFlags(start, m.searchSeq, flags)
+			}
+			if m.searchErr == "" && !m.showCell && !m.showHelp && !m.searching {
+				if pos, ok, err := m.hits.firstFrom(m.row, m.col); err != nil {
+					m.searchErr = err.Error()
+				} else if ok {
+					m.moveTo(pos.Row, pos.Col)
+				}
+			}
+			return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
+		}
+		m.matchPending = true
+		return m, batch(
+			m.ensureLoadCmd(),
+			m.ensureFlagsCmd(),
+			matchQueryCmd(m.hits, m.searchSeq, matchFirst, m.row, m.col),
+		)
+
+	case matchMsg:
+		if msg.seq != m.searchSeq {
+			return m, nil
+		}
+		m.matchPending = false
+		if msg.err != nil {
+			m.searchErr = msg.err.Error()
+		} else if msg.ok && (msg.kind != matchFirst || (!m.showCell && !m.showHelp && !m.searching)) {
+			m.moveTo(msg.pos.Row, msg.pos.Col)
+		}
+		return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
 
 	case tea.KeyMsg:
-		return m, m.handleKey(msg)
+		cmd := m.handleKey(msg)
+		return m, batch(cmd, m.ensureLoadCmd(), m.ensureFlagsCmd())
 	}
 	return m, nil
+}
+
+// applyScan installs the latest metadata snapshot, caches any returned blocks
+// intersecting the visible viewport, and clamps the cursor to known rows.
+func (m *Model) applyScan(res scanResult) {
+	m.meta = res.Snapshot
+	start := m.topRow
+	end := m.topRow + m.rowsHeight()
+	for _, b := range res.Blocks {
+		bStart := b.Ref.StartRow
+		bEnd := bStart + b.Ref.Rows
+		if bEnd > start && bStart < end {
+			m.cache.add(b)
+		}
+	}
+	m.syncViewport()
+}
+
+// ensureLoadCmd requests the first visible row whose block is not cached.
+func (m *Model) ensureLoadCmd() tea.Cmd {
+	if m.store == nil || m.closed || m.pendingLoadRow >= 0 || m.loadErr != nil {
+		return nil
+	}
+	end := min(m.topRow+m.rowsHeight(), m.meta.Rows)
+	missing := -1
+	for r := m.topRow; r < end; r++ {
+		if m.cache.lookup(r) == nil && missing < 0 {
+			missing = r
+		}
+	}
+	if missing < 0 {
+		return nil
+	}
+	m.pendingLoadRow = missing
+	return loadBlockCmd(m.store, missing)
+}
+
+// ensureFlagsCmd requests match flags for the first visible cached block whose
+// flags belong to an older search sequence.
+func (m *Model) ensureFlagsCmd() tea.Cmd {
+	if m.hits == nil || m.hits.inMemory() || m.pendingFlagsStart >= 0 || m.closed ||
+		m.loadErr != nil || m.searchErr != "" {
+		return nil
+	}
+	end := min(m.topRow+m.rowsHeight(), m.meta.Rows)
+	for _, cb := range m.cache.visibleBlocks(m.topRow, end) {
+		if cb.flagsSeq != m.searchSeq {
+			m.pendingFlagsStart = cb.Ref.StartRow
+			return flagsQueryCmd(m.hits, m.searchSeq, cb.Ref.StartRow, cb.Ref.StartRow+cb.Ref.Rows)
+		}
+	}
+	return nil
+}
+
+// cellAt returns the cell value and whether its row block is currently loaded.
+// A loaded row with fewer fields returns the empty string and true.
+func (m *Model) cellAt(row, col int) (string, bool) {
+	if m.cache == nil {
+		return "", false
+	}
+	cb := m.cache.lookup(row)
+	if cb == nil {
+		return "", false
+	}
+	r := row - cb.Ref.StartRow
+	if r < 0 || r >= len(cb.Rows) {
+		return "", false
+	}
+	if col < 0 || col >= len(cb.Rows[r]) {
+		return "", true
+	}
+	return cb.Rows[r][col], true
+}
+
+// isMatch reports whether pos is highlighted under the current search.
+func (m *Model) isMatch(pos Pos) bool {
+	if m.cache == nil {
+		return false
+	}
+	cb := m.cache.lookup(pos.Row)
+	if cb == nil || cb.flagsSeq != m.searchSeq {
+		return false
+	}
+	_, ok := cb.flags[pos]
+	return ok
 }
 
 func clamp(v, lo, hi int) int {
@@ -196,25 +480,21 @@ func (m *Model) rowsHeight() int {
 }
 
 func (m *Model) clampCursor() {
-	if m.grid == nil {
-		m.row, m.col, m.topRow, m.leftCol = 0, 0, 0, 0
-		return
-	}
-	if len(m.grid.Rows) == 0 {
-		m.row = 0
+	if m.meta.Rows == 0 {
+		m.row, m.topRow = 0, 0
 	} else {
-		m.row = clamp(m.row, 0, len(m.grid.Rows)-1)
+		m.row = clamp(m.row, 0, m.meta.Rows-1)
 	}
-	if m.grid.Cols == 0 {
-		m.col = 0
+	if m.meta.Cols == 0 {
+		m.col, m.leftCol = 0, 0
 	} else {
-		m.col = clamp(m.col, 0, m.grid.Cols-1)
+		m.col = clamp(m.col, 0, m.meta.Cols-1)
 	}
 }
 
 func (m *Model) ensureRowVisible() {
 	viewH := m.rowsHeight()
-	if m.grid == nil || len(m.grid.Rows) == 0 {
+	if m.meta.Rows == 0 {
 		m.row = 0
 		m.topRow = 0
 		return
@@ -225,7 +505,7 @@ func (m *Model) ensureRowVisible() {
 	if m.row >= m.topRow+viewH {
 		m.topRow = m.row - viewH + 1
 	}
-	maxTop := max(0, len(m.grid.Rows)-viewH)
+	maxTop := max(0, m.meta.Rows-viewH)
 	m.topRow = clamp(m.topRow, 0, maxTop)
 }
 
@@ -239,14 +519,14 @@ func colVisible(spans []colSpan, col int) bool {
 }
 
 func (m *Model) ensureColVisible() {
-	if m.grid == nil || m.grid.Cols == 0 || len(m.widths) == 0 {
+	if m.meta.Cols == 0 || len(m.meta.Widths) == 0 {
 		m.col = 0
 		m.leftCol = 0
 		return
 	}
 	w, _ := m.size()
 	gutterW := m.gutterWidth()
-	m.leftCol = clamp(m.leftCol, 0, m.grid.Cols-1)
+	m.leftCol = clamp(m.leftCol, 0, m.meta.Cols-1)
 	if m.col < m.leftCol {
 		m.leftCol = m.col
 	}
@@ -278,19 +558,41 @@ func (m *Model) moveBy(dr, dc int) {
 
 // pageBy scrolls one page up (delta -1) or down (delta 1).
 func (m *Model) pageBy(delta int) {
-	if m.grid == nil || len(m.grid.Rows) == 0 {
+	if m.meta.Rows == 0 {
 		m.syncViewport()
 		return
 	}
 	page := m.rowsHeight()
-	n := len(m.grid.Rows)
+	n := m.meta.Rows
 	maxTop := max(0, n-page)
 	m.topRow = clamp(m.topRow+delta*page, 0, maxTop)
 	m.row = clamp(m.row+delta*page, 0, n-1)
 	m.syncViewport()
 }
 
+// cancelSearch cancels any in-flight search, closes and clears the active hit
+// list, and drops cached match flags.
+func (m *Model) cancelSearch() {
+	if m.searchCancel != nil {
+		m.searchCancel()
+		m.searchCancel = nil
+	}
+	if m.hits != nil {
+		m.hits.close()
+		m.hits = nil
+	}
+	if m.cache != nil {
+		m.cache.clearFlags()
+	}
+	m.matchPending = false
+	m.pendingFlagsStart = -1
+	m.searchErr = ""
+}
+
 func (m *Model) startSearch() tea.Cmd {
+	if m.meta.Indexing || m.store == nil {
+		return nil
+	}
 	m.searching = true
 	m.input.Reset()
 	w, _ := m.size()
@@ -299,9 +601,8 @@ func (m *Model) startSearch() tea.Cmd {
 }
 
 func (m *Model) clearSearch() {
+	m.cancelSearch()
 	m.query = ""
-	m.matches = nil
-	m.matchSet = nil
 	m.searchRunning = false
 	m.searchSeq++
 }
@@ -315,16 +616,51 @@ func (m *Model) submitSearch() tea.Cmd {
 		m.clearSearch()
 		return nil
 	}
+	m.cancelSearch()
 	m.query = query
-	m.matches = nil
-	m.matchSet = nil
-	m.searchRunning = true
 	m.searchSeq++
-	if m.grid == nil {
+	if m.store == nil || m.closed {
 		m.searchRunning = false
 		return nil
 	}
-	return searchCmd(m.searchSeq, m.grid, query)
+	m.searchRunning = true
+	ctx, cancel := context.WithCancel(context.Background())
+	m.searchCancel = cancel
+	return searchCmd(ctx, m.searchSeq, m.store, query, m.lim.hitMemBytes)
+}
+
+func (m *Model) matchStep(kind matchKind) tea.Cmd {
+	if m.hits == nil {
+		return nil
+	}
+	if m.hits.inMemory() {
+		var (
+			pos Pos
+			ok  bool
+			err error
+		)
+		switch kind {
+		case matchNext:
+			pos, ok, err = m.hits.nextFrom(m.row, m.col)
+		case matchPrev:
+			pos, ok, err = m.hits.prevFrom(m.row, m.col)
+		case matchFirst:
+			pos, ok, err = m.hits.firstFrom(m.row, m.col)
+		}
+		if err != nil {
+			m.searchErr = err.Error()
+			return nil
+		}
+		if ok {
+			m.moveTo(pos.Row, pos.Col)
+		}
+		return nil
+	}
+	if m.matchPending {
+		return nil
+	}
+	m.matchPending = true
+	return matchQueryCmd(m.hits, m.searchSeq, kind, m.row, m.col)
 }
 
 func (m *Model) handleSearchInput(k tea.KeyMsg) tea.Cmd {
@@ -359,7 +695,7 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 	if key == "q" {
 		return tea.Quit
 	}
-	if !m.loaded || m.grid == nil {
+	if !m.loaded || m.store == nil {
 		return nil
 	}
 	if m.showHelp {
@@ -418,13 +754,9 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 	case "/":
 		return m.startSearch()
 	case "n":
-		if p, ok := nextMatch(m.matches, m.row, m.col); ok {
-			m.moveTo(p.Row, p.Col)
-		}
+		return m.matchStep(matchNext)
 	case "N":
-		if p, ok := prevMatch(m.matches, m.row, m.col); ok {
-			m.moveTo(p.Row, p.Col)
-		}
+		return m.matchStep(matchPrev)
 	case "esc":
 		m.clearSearch()
 	case "up", "k":
@@ -442,11 +774,13 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 	case "g":
 		m.moveTo(0, m.col)
 	case "G":
-		m.moveTo(len(m.grid.Rows)-1, m.col)
+		if !m.meta.Indexing && m.meta.Rows > 0 {
+			m.moveTo(m.meta.Rows-1, m.col)
+		}
 	case "0":
 		m.moveTo(m.row, 0)
 	case "$":
-		m.moveTo(m.row, m.grid.Cols-1)
+		m.moveTo(m.row, m.meta.Cols-1)
 	}
 	return nil
 }

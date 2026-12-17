@@ -2,40 +2,35 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-func makeNavGrid(rows, cols int) *Grid {
-	g := &Grid{
-		Cols:      cols,
-		HasHeader: true,
-		Header:    make([]string, cols),
-		Rows:      make([][]string, rows),
+func makeNavModel(t *testing.T, rows, cols, w, h int) *Model {
+	t.Helper()
+	if cols == 0 {
+		return newLoadedModel(t, "", ',', false, w, h, defaultLimits())
 	}
-	for c := range g.Header {
-		g.Header[c] = fmt.Sprintf("h%d", c)
-	}
-	for r := range g.Rows {
-		g.Rows[r] = make([]string, cols)
-		for c := range g.Rows[r] {
-			g.Rows[r][c] = "x"
+	var b strings.Builder
+	for c := 0; c < cols; c++ {
+		if c > 0 {
+			b.WriteByte(',')
 		}
+		fmt.Fprintf(&b, "h%d", c)
 	}
-	return g
-}
-
-func makeNavModel(rows, cols, w, h int) *Model {
-	g := makeNavGrid(rows, cols)
-	return &Model{
-		loaded:   true,
-		grid:     g,
-		widths:   columnWidths(g, maxColWidth),
-		termW:    w,
-		termH:    h,
-		filename: "t.csv",
+	b.WriteByte('\n')
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if c > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('x')
+		}
+		b.WriteByte('\n')
 	}
+	return newLoadedModel(t, b.String(), ',', false, w, h, defaultLimits())
 }
 
 func keyMsg(s string) tea.KeyMsg {
@@ -74,7 +69,7 @@ func TestMoveClamps(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := makeNavModel(5, 4, 40, 12)
+			m := makeNavModel(t, 5, 4, 40, 12)
 			m.moveTo(tt.startRow, tt.startCol)
 			m.moveBy(tt.dr, tt.dc)
 			if m.row != tt.wantRow || m.col != tt.wantCol {
@@ -85,7 +80,7 @@ func TestMoveClamps(t *testing.T) {
 }
 
 func TestMoveScrollsViewport(t *testing.T) {
-	m := makeNavModel(20, 8, 20, 8) // 5 visible data rows, 3 visible columns
+	m := makeNavModel(t, 20, 8, 20, 8) // 5 visible data rows, 3 visible columns
 	for i := 0; i < 5; i++ {
 		m.moveBy(1, 0)
 	}
@@ -118,7 +113,7 @@ func TestMoveScrollsViewport(t *testing.T) {
 }
 
 func TestNavigationKeys(t *testing.T) {
-	m := makeNavModel(20, 8, 20, 8)
+	m := makeNavModel(t, 20, 8, 20, 8)
 	steps := []struct {
 		key                  string
 		wantRow, wantTopRow  int
@@ -152,7 +147,7 @@ func TestNavigationKeys(t *testing.T) {
 }
 
 func TestNavigationOnEmptyAndHeaderOnlyGrids(t *testing.T) {
-	empty := makeNavModel(0, 0, 40, 12)
+	empty := makeNavModel(t, 0, 0, 40, 12)
 	empty.moveBy(1, 1)
 	empty.handleKey(keyMsg("pgdown"))
 	empty.handleKey(keyMsg("G"))
@@ -161,7 +156,7 @@ func TestNavigationOnEmptyAndHeaderOnlyGrids(t *testing.T) {
 		t.Errorf("empty grid moved to row=%d col=%d top=%d left=%d", empty.row, empty.col, empty.topRow, empty.leftCol)
 	}
 
-	headerOnly := makeNavModel(0, 3, 40, 12)
+	headerOnly := makeNavModel(t, 0, 3, 40, 12)
 	headerOnly.moveBy(1, 0)
 	if headerOnly.row != 0 || headerOnly.col != 0 || headerOnly.leftCol != 0 {
 		t.Errorf("header-only grid moved to row=%d col=%d left=%d", headerOnly.row, headerOnly.col, headerOnly.leftCol)
@@ -169,7 +164,7 @@ func TestNavigationOnEmptyAndHeaderOnlyGrids(t *testing.T) {
 }
 
 func TestPageKeysOnSmallGrid(t *testing.T) {
-	m := makeNavModel(3, 2, 40, 8)
+	m := makeNavModel(t, 3, 2, 40, 8)
 	m.handleKey(keyMsg("pgdown"))
 	if m.row != 2 || m.topRow != 0 {
 		t.Errorf("pgdown on 3 rows: row=%d topRow=%d, want row=2 topRow=0", m.row, m.topRow)
@@ -181,7 +176,7 @@ func TestPageKeysOnSmallGrid(t *testing.T) {
 }
 
 func TestSyncViewportAfterResize(t *testing.T) {
-	m := makeNavModel(20, 8, 40, 12)
+	m := makeNavModel(t, 20, 8, 40, 12)
 	m.moveTo(15, 6)
 	if m.row != 15 || m.col != 6 || m.leftCol != 0 {
 		t.Fatalf("setup: row=%d topRow=%d col=%d leftCol=%d", m.row, m.topRow, m.col, m.leftCol)

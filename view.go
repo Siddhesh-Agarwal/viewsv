@@ -105,16 +105,15 @@ func (m *Model) errorView(w, h int) string {
 
 func (m *Model) gutterWidth() int {
 	n := 1
-	if m.grid != nil && len(m.grid.Rows) > n {
-		n = len(m.grid.Rows)
+	if m.meta.Rows > n {
+		n = m.meta.Rows
 	}
 	return len(strconv.Itoa(n))
 }
 
 // visibleColumns returns the columns from leftCol that fit in width w.
 func (m *Model) visibleColumns(gutterW, w int) []colSpan {
-	g := m.grid
-	if g == nil || g.Cols == 0 {
+	if m.meta.Cols == 0 {
 		return nil
 	}
 	remaining := w - (gutterW + 3) // gutter block + first separator
@@ -122,11 +121,11 @@ func (m *Model) visibleColumns(gutterW, w int) []colSpan {
 		return nil
 	}
 	var spans []colSpan
-	for c := m.leftCol; c < g.Cols; c++ {
-		if c < 0 || c >= len(m.widths) {
+	for c := m.leftCol; c < m.meta.Cols; c++ {
+		if c < 0 || c >= len(m.meta.Widths) {
 			break
 		}
-		cw := m.widths[c]
+		cw := m.meta.Widths[c]
 		cost := cw + 2
 		if len(spans) > 0 {
 			cost++ // separator between columns
@@ -158,7 +157,11 @@ func (m *Model) headerLine(gutterW int, spans []colSpan) string {
 		if i > 0 {
 			b.WriteString(styleSep.Render("│"))
 		}
-		text := padRight(sanitize(m.grid.Header[sp.col]), sp.width)
+		label := ""
+		if sp.col >= 0 && sp.col < len(m.meta.Header) {
+			label = m.meta.Header[sp.col]
+		}
+		text := padRight(sanitize(label), sp.width)
 		b.WriteString(styleHeader.Render(" " + text + " "))
 	}
 	return b.String()
@@ -197,10 +200,20 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 		if i > 0 {
 			b.WriteString(styleSep.Render("│"))
 		}
-		text := padRight(sanitize(m.grid.Rows[r][sp.col]), sp.width)
-		cell := " " + text + " "
-		_, isMatch := m.matchSet[Pos{Row: r, Col: sp.col}]
+		value, loaded := m.cellAt(r, sp.col)
 		isCurrent := r == m.row && sp.col == m.col
+		if !loaded {
+			cell := " " + padRight("…", sp.width) + " "
+			if isCurrent {
+				b.WriteString(styleCurrent.Render(cell))
+			} else {
+				b.WriteString(styleDim.Render(cell))
+			}
+			continue
+		}
+		text := padRight(sanitize(value), sp.width)
+		cell := " " + text + " "
+		isMatch := m.isMatch(Pos{Row: r, Col: sp.col})
 		switch {
 		case isCurrent && isMatch:
 			b.WriteString(styleCurrentMatch.Render(cell))
@@ -215,25 +228,55 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 	return b.String()
 }
 
+func (m *Model) indexingProgress(snap tableSnapshot) string {
+	if !snap.Indexing {
+		return ""
+	}
+	if snap.TotalBytes > 0 {
+		pct := int(snap.IndexedBytes * 100 / snap.TotalBytes)
+		pct = clamp(pct, 0, 100)
+		return fmt.Sprintf("indexing %d%%", pct)
+	}
+	if snap.IndexedBytes > 0 {
+		return fmt.Sprintf("indexing %d KB", (snap.IndexedBytes+1023)/1024)
+	}
+	return "indexing…"
+}
+
 func (m *Model) statusText() string {
-	if m.grid == nil {
+	if m.store == nil {
 		return " " + m.filename + " "
 	}
 	parts := []string{m.filename}
-	nRows := len(m.grid.Rows)
-	if nRows == 0 {
-		parts = append(parts, "0 rows", fmt.Sprintf("%d cols", m.grid.Cols))
-	} else {
-		parts = append(parts, fmt.Sprintf("row %d/%d", m.row+1, nRows))
-		if m.grid.Cols > 0 {
-			parts = append(parts, fmt.Sprintf("col %d/%d", m.col+1, m.grid.Cols))
+	if m.meta.Indexing {
+		if prog := m.indexingProgress(m.meta); prog != "" {
+			parts = append(parts, prog)
 		}
 	}
+	nRows := m.meta.Rows
+	if nRows == 0 {
+		parts = append(parts, "0 rows", fmt.Sprintf("%d cols", m.meta.Cols))
+	} else {
+		parts = append(parts, fmt.Sprintf("row %d/%d", m.row+1, nRows))
+		if m.meta.Cols > 0 {
+			parts = append(parts, fmt.Sprintf("col %d/%d", m.col+1, m.meta.Cols))
+		}
+	}
+	if m.pendingLoadRow >= 0 {
+		parts = append(parts, "loading…")
+	}
 	if m.query != "" {
-		if m.searchRunning {
+		switch {
+		case m.searchErr != "":
+			parts = append(parts, fmt.Sprintf("/%s  search failed: %s", sanitize(m.query), sanitize(m.searchErr)))
+		case m.searchRunning:
 			parts = append(parts, "/"+sanitize(m.query)+"  searching…")
-		} else {
-			parts = append(parts, fmt.Sprintf("/%s  %s", sanitize(m.query), matchCountText(len(m.matches))))
+		default:
+			n := 0
+			if m.hits != nil {
+				n = m.hits.count()
+			}
+			parts = append(parts, fmt.Sprintf("/%s  %s", sanitize(m.query), matchCountText(n)))
 		}
 	}
 	return " " + strings.Join(parts, "  ·  ") + " "
@@ -260,8 +303,7 @@ func (m *Model) bottomLine(w int) string {
 }
 
 func (m *Model) tableView(w, h int) string {
-	g := m.grid
-	if g == nil || g.Cols == 0 {
+	if m.meta.Cols == 0 {
 		areaRows := max(0, h-1)
 		mid := areaRows / 2
 		lines := make([]string, 0, h)
@@ -284,7 +326,7 @@ func (m *Model) tableView(w, h int) string {
 
 	dataH := max(0, h-3)
 	for i := 0; i < dataH; i++ {
-		if len(g.Rows) == 0 {
+		if m.meta.Rows == 0 {
 			if i == 0 {
 				lines = append(lines, padLineToWidth(" "+styleDim.Render("(no data rows)"), w))
 			} else {
@@ -293,7 +335,7 @@ func (m *Model) tableView(w, h int) string {
 			continue
 		}
 		r := m.topRow + i
-		if r >= len(g.Rows) {
+		if r >= m.meta.Rows {
 			lines = append(lines, strings.Repeat(" ", w))
 			continue
 		}

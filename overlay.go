@@ -44,16 +44,10 @@ func (m *Model) popupLayout(w, h int) (innerW, visible int, showTitle, showFoote
 
 // popupValueLines returns the full cell value, escaped and wrapped to innerW.
 func (m *Model) popupValueLines(innerW int) []string {
-	if m.grid == nil || m.row < 0 || m.row >= len(m.grid.Rows) || m.col < 0 || m.col >= m.grid.Cols {
-		return []string{""}
-	}
-	return wrapText(sanitize(m.grid.Rows[m.row][m.col]), innerW)
+	return wrapText(sanitize(m.cellValue), innerW)
 }
 
 func (m *Model) popupMaxScroll() int {
-	if m.grid == nil {
-		return 0
-	}
 	w, h := m.size()
 	innerW, visible, _, _ := m.popupLayout(w, h)
 	lines := m.popupValueLines(innerW)
@@ -65,9 +59,14 @@ func (m *Model) clampCellScroll() {
 }
 
 func (m *Model) openCellPopup() {
-	if m.grid == nil || len(m.grid.Rows) == 0 || m.grid.Cols == 0 {
+	if m.meta.Cols == 0 || m.meta.Rows == 0 || m.row < 0 || m.row >= m.meta.Rows || m.col < 0 || m.col >= m.meta.Cols {
 		return
 	}
+	value, loaded := m.cellAt(m.row, m.col)
+	if !loaded {
+		return
+	}
+	m.cellValue = value
 	m.showCell = true
 	m.showHelp = false
 	m.cellScroll = 0
@@ -83,8 +82,8 @@ func (m *Model) cellView(w, h int) string {
 	content := make([]string, 0, visible+2)
 	if showTitle {
 		title := fmt.Sprintf("Row %d, Col %d", m.row+1, m.col+1)
-		if m.grid != nil && m.col >= 0 && m.col < len(m.grid.Header) {
-			if label := sanitize(m.grid.Header[m.col]); label != "" {
+		if m.col >= 0 && m.col < len(m.meta.Header) {
+			if label := sanitize(m.meta.Header[m.col]); label != "" {
 				title += " · " + label
 			}
 		}

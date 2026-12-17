@@ -141,6 +141,7 @@ func main() {
 	}
 
 	m := newModel(opts.file, name, opts.delimiter, opts.noHeader)
+	defer m.close()
 	p := tea.NewProgram(m, progOpts...)
 	final, err := p.Run()
 	if err != nil {

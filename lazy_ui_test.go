@@ -1,0 +1,492 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func drainCommands(t *testing.T, m *Model, cmd tea.Cmd) {
+	t.Helper()
+	runCmdTree(t, m, cmd)
+}
+
+func runCmdTree(t *testing.T, m *Model, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	if msg == nil {
+		return
+	}
+	if bm, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range bm {
+			runCmdTree(t, m, sub)
+		}
+		return
+	}
+	_, next := m.Update(msg)
+	runCmdTree(t, m, next)
+}
+
+func TestBatchDropsNils(t *testing.T) {
+	if batch() != nil || batch(nil, nil) != nil {
+		t.Fatal("empty batch should return nil")
+	}
+	c1 := func() tea.Msg { return "one" }
+	c2 := func() tea.Msg { return "two" }
+	single := batch(nil, c1, nil)
+	if single == nil {
+		t.Fatal("single batch returned nil")
+	}
+	if got := single(); got != "one" {
+		t.Fatalf("single batch msg = %#v, want %q", got, "one")
+	}
+	multi := batch(c1, c2)
+	if multi == nil {
+		t.Fatal("multi batch returned nil")
+	}
+	msg := multi()
+	bm, ok := msg.(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("multi batch returned %T, want tea.BatchMsg", msg)
+	}
+	if len(bm) != 2 {
+		t.Fatalf("multi batch has %d cmds, want 2", len(bm))
+	}
+}
+
+func TestLazyModelInitialScreenAndIndexingGate(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("a,b\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&b, "r%d,x\n", i)
+	}
+	m := newModelWithLimits("", "t.csv", ',', false, defaultLimits())
+	t.Cleanup(m.close)
+	m.stdin = strings.NewReader(b.String())
+	m.termW, m.termH = 40, 10
+	cmd := m.Init()
+	msg := cmd()
+	opened, ok := msg.(openedMsg)
+	if !ok {
+		t.Fatalf("Init msg = %T, want openedMsg", msg)
+	}
+	_, next := m.Update(opened)
+	if !m.loaded || !m.meta.Indexing || m.meta.Rows == 0 {
+		t.Fatalf("initial state: loaded=%v indexing=%v rows=%d", m.loaded, m.meta.Indexing, m.meta.Rows)
+	}
+	if m.View() == m.loadingView(40, 10) {
+		t.Fatal("still on loading view")
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "r0") || !strings.Contains(ansi.Strip(m.View()), "indexing") {
+		t.Fatalf("initial view:\n%s", ansi.Strip(m.View()))
+	}
+	m.handleKey(keyMsg("G"))
+	if m.row != 0 {
+		t.Fatalf("G moved cursor during indexing to %d", m.row)
+	}
+	m.handleKey(keyMsg("/"))
+	if m.searching {
+		t.Fatal("search input opened during indexing")
+	}
+	drainCommands(t, m, next)
+	if m.meta.Indexing || m.meta.Rows != 300 {
+		t.Fatalf("final meta = %+v", m.meta)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "row 1/300") {
+		t.Fatalf("final status:\n%s", ansi.Strip(m.View()))
+	}
+	m.handleKey(keyMsg("G"))
+	if m.row != 299 {
+		t.Fatalf("G row=%d, want 299", m.row)
+	}
+	m.handleKey(keyMsg("/"))
+	if !m.searching {
+		t.Fatal("search did not open after indexing")
+	}
+}
+
+func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("a,b\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&b, "r%d,x\n", i)
+	}
+	lim := defaultLimits()
+	lim.blockMaxRows = 1
+	lim.scanBatchRows = 8
+	st, err := openTable(tableOptions{
+		filename: "t.csv", delimiter: ',', limits: lim,
+		stdin: strings.NewReader(b.String()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocks []dataBlock
+	var final tableSnapshot
+	for {
+		res := st.scan(lim.scanBatchRows)
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		blocks = append(blocks, res.Blocks...)
+		final = res.Snapshot
+		if res.Done {
+			break
+		}
+	}
+	maxBlockBytes := 0
+	for _, blk := range blocks {
+		if n := blockDataBytes(blk); n > maxBlockBytes {
+			maxBlockBytes = n
+		}
+	}
+	if maxBlockBytes == 0 {
+		t.Fatal("no blocks scanned")
+	}
+	// Budget holds eight single-row blocks: the seven initial visible blocks
+	// fit, and loading the seven rows near the end evicts row 0 and friends.
+	lim.cacheBytes = 8 * maxBlockBytes
+	m := newModelWithLimits("", "t.csv", ',', false, lim)
+	m.store, m.loaded, m.meta = st, true, final
+	m.termW, m.termH = 80, 10
+	m.syncViewport()
+	t.Cleanup(m.close)
+	for _, blk := range blocks {
+		if blk.Ref.StartRow < m.rowsHeight() {
+			m.cache.add(blk)
+		}
+	}
+	if m.cache.lookup(39) != nil {
+		t.Fatal("last row unexpectedly cached")
+	}
+
+	_, loadCmd := m.Update(keyMsg("G"))
+	if m.row != 39 {
+		t.Fatalf("G row = %d, want 39", m.row)
+	}
+	if loadCmd == nil {
+		t.Fatal("G returned no load command")
+	}
+	if m.pendingLoadRow != 33 {
+		t.Fatalf("pendingLoadRow = %d, want 33", m.pendingLoadRow)
+	}
+	out := m.View()
+	assertScreen(t, out, 80, 10)
+	plain := ansi.Strip(out)
+	if !strings.Contains(plain, "…") {
+		t.Fatalf("no placeholder while loading:\n%s", plain)
+	}
+	if !strings.Contains(m.statusText(), "loading") {
+		t.Fatalf("status = %q, want loading indicator", m.statusText())
+	}
+	msg := loadCmd()
+	bm, ok := msg.(blockMsg)
+	if !ok {
+		t.Fatalf("load cmd msg = %T, want blockMsg", msg)
+	}
+	if bm.err != nil {
+		t.Fatal(bm.err)
+	}
+	_, next := m.Update(msg)
+	if m.cache.lookup(33) == nil {
+		t.Fatal("loaded block missing from cache")
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "r33") {
+		t.Fatalf("placeholder not replaced by row value:\n%s", ansi.Strip(m.View()))
+	}
+	drainCommands(t, m, next)
+	if m.pendingLoadRow != -1 {
+		t.Fatalf("pendingLoadRow = %d, want -1", m.pendingLoadRow)
+	}
+	if m.cache.lookup(39) == nil {
+		t.Fatal("last row block missing from cache")
+	}
+	assertScreen(t, m.View(), 80, 10)
+	if !strings.Contains(ansi.Strip(m.View()), "r39") {
+		t.Fatalf("last row not visible after loading:\n%s", ansi.Strip(m.View()))
+	}
+	if m.cache.lookup(0) != nil {
+		t.Fatal("row 0 still cached, expected LRU eviction")
+	}
+
+	_, backCmd := m.Update(keyMsg("g"))
+	if backCmd == nil {
+		t.Fatal("g returned no load command")
+	}
+	if m.pendingLoadRow != 0 {
+		t.Fatalf("pendingLoadRow = %d, want 0", m.pendingLoadRow)
+	}
+	backMsg := backCmd()
+	bm, ok = backMsg.(blockMsg)
+	if !ok {
+		t.Fatalf("back load msg = %T, want blockMsg", backMsg)
+	}
+	if bm.row != 0 || bm.err != nil {
+		t.Fatalf("back block = row %d err %v", bm.row, bm.err)
+	}
+	_, next = m.Update(backMsg)
+	drainCommands(t, m, next)
+	if m.pendingLoadRow != -1 {
+		t.Fatalf("pendingLoadRow after reload = %d, want -1", m.pendingLoadRow)
+	}
+	if m.cache.lookup(0) == nil {
+		t.Fatal("row 0 not reloaded into cache")
+	}
+	assertScreen(t, m.View(), 80, 10)
+	if !strings.Contains(ansi.Strip(m.View()), "r0") {
+		t.Fatalf("row 0 not visible after reload:\n%s", ansi.Strip(m.View()))
+	}
+}
+
+func TestLazyModelPopupSurvivesEviction(t *testing.T) {
+	longVal := "start-" + strings.Repeat("middle ", 39) + "ENDMARK"
+	csv := "a,b\nx,\"" + longVal + "\"\n"
+	m := newLoadedModel(t, csv, ',', false, 30, 8, defaultLimits())
+	m.moveTo(0, 1)
+	m.handleKey(keyMsg("enter"))
+	if !m.showCell {
+		t.Fatal("popup did not open")
+	}
+	saved := m.cellValue
+	if saved != longVal {
+		t.Fatalf("cellValue = %q, want full original", saved)
+	}
+	m.cache.clear()
+	m.handleKey(keyMsg("G"))
+	out := m.View()
+	lines := assertScreen(t, out, 30, 8)
+	plain := ansi.Strip(strings.Join(lines, "\n"))
+	if !strings.Contains(plain, "ENDMARK") {
+		t.Fatalf("popup lost value after eviction:\n%s", plain)
+	}
+	if m.cellValue != saved {
+		t.Fatal("cellValue changed after eviction")
+	}
+	m.Update(tea.WindowSizeMsg{Width: 60, Height: 12})
+	lines = assertScreen(t, m.View(), 60, 12)
+	plain = ansi.Strip(strings.Join(lines, "\n"))
+	if !strings.Contains(plain, "ENDMARK") {
+		t.Fatalf("popup lost value after resize:\n%s", plain)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
+	assertScreen(t, m.View(), 20, 6)
+}
+
+func TestLazyModelErrorAfterRowsReplacesView(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("a,b\n")
+	for i := 0; i < 128; i++ {
+		fmt.Fprintf(&b, "r%d,x\n", i)
+	}
+	m := newModelWithLimits("", "t.csv", ',', false, defaultLimits())
+	t.Cleanup(m.close)
+	m.stdin = &errAfterReader{data: b.String(), err: errors.New("disk read failed")}
+	m.termW, m.termH = 40, 10
+	msg := m.Init()()
+	opened, ok := msg.(openedMsg)
+	if !ok {
+		t.Fatalf("Init msg = %T, want openedMsg", msg)
+	}
+	if opened.err != nil {
+		t.Fatalf("open err = %v", opened.err)
+	}
+	_, next := m.Update(opened)
+	if m.loadErr != nil {
+		t.Fatalf("unexpected early loadErr: %v", m.loadErr)
+	}
+	openedPlain := ansi.Strip(m.View())
+	if !strings.Contains(openedPlain, "r0") {
+		t.Fatalf("opened rows not visible:\n%s", openedPlain)
+	}
+	if strings.Contains(openedPlain, "Error") {
+		t.Fatalf("error shown before scan failed:\n%s", openedPlain)
+	}
+	if next == nil {
+		t.Fatal("no next scan command after opened")
+	}
+	scanMsg := next()
+	if _, ok := scanMsg.(scannedMsg); !ok {
+		t.Fatalf("next cmd msg = %T, want scannedMsg", scanMsg)
+	}
+	m.Update(scanMsg)
+	if m.loadErr == nil {
+		t.Fatal("expected loadErr after scan failure")
+	}
+	out := m.View()
+	assertScreen(t, out, 40, 10)
+	plain := ansi.Strip(out)
+	flat := strings.Join(strings.Fields(plain), " ")
+	for _, want := range []string{"Error", "disk read failed", "Press q to quit"} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("error view missing %q:\n%s", want, plain)
+		}
+	}
+}
+
+func TestLazyModelFinalWidthsAndDollarColumn(t *testing.T) {
+	lim := defaultLimits()
+	lim.blockMaxRows = 1
+	lim.scanBatchRows = 1
+	lim.initialScanRows = 1
+	m := newModelWithLimits("", "t.csv", ',', false, lim)
+	t.Cleanup(m.close)
+	m.stdin = strings.NewReader("a,b\nx,y\nwwwww,z,extra\n")
+	m.termW, m.termH = 50, 10
+	msg := m.Init()()
+	opened, ok := msg.(openedMsg)
+	if !ok {
+		t.Fatalf("Init msg = %T, want openedMsg", msg)
+	}
+	if opened.err != nil || opened.res.Err != nil {
+		t.Fatalf("open err = %v scan err = %v", opened.err, opened.res.Err)
+	}
+	_, next := m.Update(opened)
+	if m.meta.Cols != 2 {
+		t.Fatalf("provisional cols = %d, want 2", m.meta.Cols)
+	}
+	if !m.meta.Indexing {
+		t.Fatal("expected indexing to be in progress")
+	}
+	m.handleKey(keyMsg("$"))
+	if m.col != 1 {
+		t.Fatalf("$ during indexing col = %d, want 1", m.col)
+	}
+	if next == nil {
+		t.Fatal("expected remaining scan command")
+	}
+	drainCommands(t, m, next)
+	if m.meta.Indexing {
+		t.Fatalf("still indexing: %+v", m.meta)
+	}
+	if m.meta.Cols != 3 {
+		t.Fatalf("final cols = %d, want 3", m.meta.Cols)
+	}
+	if len(m.meta.Widths) != 3 || m.meta.Widths[0] != 5 {
+		t.Fatalf("final widths = %v, want first width 5", m.meta.Widths)
+	}
+	m.handleKey(keyMsg("$"))
+	if m.col != 2 {
+		t.Fatalf("$ after indexing col = %d, want 2", m.col)
+	}
+	if !strings.Contains(m.statusText(), "col 3/3") {
+		t.Fatalf("status = %q, want col 3/3", m.statusText())
+	}
+	assertScreen(t, m.View(), 50, 10)
+}
+
+func TestLazyModelSearchErrorStaysInStatus(t *testing.T) {
+	m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
+	m.query = "x"
+	m.searchSeq++
+	m.searchRunning = true
+	m.Update(searchedMsg{seq: m.searchSeq, query: "x", err: errors.New("search boom")})
+	if m.searchRunning {
+		t.Fatal("searchRunning still true after error")
+	}
+	if m.loadErr != nil {
+		t.Fatalf("search error became loadErr: %v", m.loadErr)
+	}
+	if m.hits != nil {
+		t.Fatal("hits not cleared after search error")
+	}
+	plain := ansi.Strip(m.View())
+	if !strings.Contains(plain, "x") || !strings.Contains(plain, "a") {
+		t.Fatalf("table not rendered after search error:\n%s", plain)
+	}
+	status := m.statusText()
+	if !strings.Contains(status, "search failed") || !strings.Contains(status, "search boom") {
+		t.Fatalf("status = %q, want failure message", status)
+	}
+}
+
+func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
+	lim := defaultLimits()
+	lim.hitMemBytes = 16
+	csv := "id,name\n1,alpha beta\n2,gamma\n3,beta alpha\n4,BETA\n"
+	m := newLoadedModel(t, csv, ',', false, 60, 12, lim)
+	cmd := runSearch(t, m, "beta")
+	if cmd == nil {
+		t.Fatal("search returned nil command")
+	}
+	msg := cmd()
+	if _, ok := msg.(searchedMsg); !ok {
+		t.Fatalf("search msg = %T, want searchedMsg", msg)
+	}
+	_, next := m.Update(msg)
+	if m.hits == nil || m.hits.inMemory() {
+		t.Fatal("expected spilled hit list")
+	}
+	if m.hits.count() != 3 {
+		t.Fatalf("hit count = %d, want 3", m.hits.count())
+	}
+	if !strings.Contains(m.statusText(), "3 matches") {
+		t.Fatalf("status = %q, want 3 matches", m.statusText())
+	}
+	// Clear the cache so the first match must load and flag its block.
+	m.cache.clear()
+	drainCommands(t, m, next)
+	if m.row != 0 || m.col != 1 {
+		t.Fatalf("cursor after search = (%d,%d), want (0,1)", m.row, m.col)
+	}
+	if m.matchPending {
+		t.Fatal("matchPending still true after first match")
+	}
+	if !m.isMatch(Pos{Row: 0, Col: 1}) {
+		t.Fatal("first match not highlighted")
+	}
+
+	m.cache.clear()
+	_, next = m.Update(keyMsg("n"))
+	drainCommands(t, m, next)
+	if m.row != 2 || m.col != 1 {
+		t.Fatalf("after n: cursor = (%d,%d), want (2,1)", m.row, m.col)
+	}
+	if !m.isMatch(Pos{Row: 2, Col: 1}) {
+		t.Fatal("next match highlight not loaded")
+	}
+
+	_, next = m.Update(keyMsg("n"))
+	drainCommands(t, m, next)
+	if m.row != 3 || m.col != 1 {
+		t.Fatalf("second n cursor = (%d,%d), want (3,1)", m.row, m.col)
+	}
+	_, next = m.Update(keyMsg("n"))
+	drainCommands(t, m, next)
+	if m.row != 0 || m.col != 1 {
+		t.Fatalf("wrapping n cursor = (%d,%d), want (0,1)", m.row, m.col)
+	}
+	_, next = m.Update(keyMsg("N"))
+	drainCommands(t, m, next)
+	if m.row != 3 || m.col != 1 {
+		t.Fatalf("wrapping N cursor = (%d,%d), want (3,1)", m.row, m.col)
+	}
+
+	oldHits := m.hits
+	cmd = runSearch(t, m, "gamma")
+	if m.hits != nil {
+		t.Fatal("old hits not cleared when starting new search")
+	}
+	if _, err := oldHits.flagsForRows(0, 10); err == nil {
+		t.Fatal("old hit list not closed when starting new search")
+	}
+	if m.isMatch(Pos{Row: 0, Col: 1}) {
+		t.Fatal("old match highlight still present before new result")
+	}
+	drainCommands(t, m, cmd)
+	if m.hits == nil || m.hits.count() != 1 {
+		t.Fatalf("new search hits = %v, want count 1", m.hits)
+	}
+	if m.row != 1 || m.col != 1 {
+		t.Fatalf("cursor after new search = (%d,%d), want (1,1)", m.row, m.col)
+	}
+	if !m.isMatch(Pos{Row: 1, Col: 1}) || m.isMatch(Pos{Row: 0, Col: 1}) {
+		t.Fatal("highlights not replaced by new search")
+	}
+}
