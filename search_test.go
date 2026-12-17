@@ -1,0 +1,396 @@
+package main
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+func TestIsCaseSensitiveQuery(t *testing.T) {
+	tests := []struct {
+		query string
+		want  bool
+	}{
+		{"", false},
+		{"foo", false},
+		{"123 _-", false},
+		{"Foo", true},
+		{"FOO", true},
+		{"fooBar", true},
+		{"Ä", true},
+		{"ä", false},
+		{"café", false},
+		{"Café", true},
+		{"日本語", false},
+	}
+	for _, tt := range tests {
+		if got := isCaseSensitiveQuery(tt.query); got != tt.want {
+			t.Errorf("isCaseSensitiveQuery(%q) = %v, want %v", tt.query, got, tt.want)
+		}
+	}
+}
+
+func TestSearchGrid(t *testing.T) {
+	standard := "Name,Note\nAlice,hello\nBob,HELLO world\nCarol,Hello\nDave,help\n"
+	unicodeCSV := "word,other\ncafé,Äpfel\nCAFÉ,äpfel\n"
+	tests := []struct {
+		name  string
+		csv   string
+		query string
+		want  []Pos
+	}{
+		{
+			name:  "lowercase query is case insensitive",
+			csv:   standard,
+			query: "hello",
+			want:  []Pos{{0, 1}, {1, 1}, {2, 1}},
+		},
+		{
+			name:  "query with uppercase is case sensitive",
+			csv:   standard,
+			query: "Hello",
+			want:  []Pos{{2, 1}},
+		},
+		{
+			name:  "all caps query is case sensitive",
+			csv:   standard,
+			query: "HELLO",
+			want:  []Pos{{1, 1}},
+		},
+		{
+			name:  "matches substring in first column",
+			csv:   standard,
+			query: "ali",
+			want:  []Pos{{0, 0}},
+		},
+		{
+			name:  "case sensitive first column",
+			csv:   standard,
+			query: "Ali",
+			want:  []Pos{{0, 0}},
+		},
+		{
+			name:  "no matches",
+			csv:   standard,
+			query: "zzz",
+			want:  nil,
+		},
+		{
+			name:  "empty query",
+			csv:   standard,
+			query: "",
+			want:  nil,
+		},
+		{
+			name:  "header is not searched",
+			csv:   standard,
+			query: "Name",
+			want:  nil,
+		},
+		{
+			name:  "unicode case insensitive",
+			csv:   unicodeCSV,
+			query: "café",
+			want:  []Pos{{0, 0}, {1, 0}},
+		},
+		{
+			name:  "unicode uppercase query is sensitive",
+			csv:   unicodeCSV,
+			query: "Äpfel",
+			want:  []Pos{{0, 1}},
+		},
+		{
+			name:  "unicode lowercase query matches both cases",
+			csv:   unicodeCSV,
+			query: "äpfel",
+			want:  []Pos{{0, 1}, {1, 1}},
+		},
+		{
+			name:  "embedded newline is searchable",
+			csv:   "a,b\n\"line1\nline2\",x\n",
+			query: "line2",
+			want:  []Pos{{0, 0}},
+		},
+		{
+			name:  "empty grid",
+			csv:   "",
+			query: "x",
+			want:  nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g, err := parseCSV([]byte(tt.csv), ',', false)
+			if err != nil {
+				t.Fatalf("parseCSV: %v", err)
+			}
+			got := searchGrid(g, tt.query)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("searchGrid(%q) = %#v, want %#v", tt.query, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMatchNavigation(t *testing.T) {
+	hits := []Pos{{0, 1}, {0, 3}, {2, 0}}
+	tests := []struct {
+		name     string
+		fn       func([]Pos, int, int) (Pos, bool)
+		row, col int
+		want     Pos
+		wantOK   bool
+	}{
+		{"next from before first", nextMatch, 0, 0, Pos{0, 1}, true},
+		{"next from a match", nextMatch, 0, 1, Pos{0, 3}, true},
+		{"next from between", nextMatch, 0, 2, Pos{0, 3}, true},
+		{"next between rows", nextMatch, 0, 3, Pos{2, 0}, true},
+		{"next wraps at end", nextMatch, 2, 0, Pos{0, 1}, true},
+		{"next wraps from after last", nextMatch, 9, 0, Pos{0, 1}, true},
+		{"prev from before first wraps", prevMatch, 0, 0, Pos{2, 0}, true},
+		{"prev from match wraps back", prevMatch, 0, 1, Pos{2, 0}, true},
+		{"prev from last", prevMatch, 0, 3, Pos{0, 1}, true},
+		{"prev from last match", prevMatch, 2, 0, Pos{0, 3}, true},
+		{"prev wraps from after last", prevMatch, 9, 0, Pos{2, 0}, true},
+		{"first from start", firstMatchFrom, 0, 0, Pos{0, 1}, true},
+		{"first includes current cell", firstMatchFrom, 0, 1, Pos{0, 1}, true},
+		{"first after current", firstMatchFrom, 0, 2, Pos{0, 3}, true},
+		{"first wraps after last", firstMatchFrom, 3, 0, Pos{0, 1}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := tt.fn(hits, tt.row, tt.col)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("(%d,%d) = (%v,%v), want (%v,%v)", tt.row, tt.col, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+
+	for _, fn := range []func([]Pos, int, int) (Pos, bool){nextMatch, prevMatch, firstMatchFrom} {
+		if _, ok := fn(nil, 0, 0); ok {
+			t.Errorf("empty hits should not yield a match")
+		}
+	}
+}
+
+func makeSearchModel(g *Grid, w, h int) *Model {
+	m := newModel("", "t.csv", ',', false)
+	m.loaded = true
+	m.grid = g
+	m.widths = columnWidths(g, maxColWidth)
+	m.termW, m.termH = w, h
+	m.syncViewport()
+	return m
+}
+
+func runSearch(t *testing.T, m *Model, query string) tea.Cmd {
+	t.Helper()
+	m.handleKey(keyMsg("/"))
+	if !m.searching {
+		t.Fatal("expected search input mode after /")
+	}
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(query)})
+	if got := m.input.Value(); got != query {
+		t.Fatalf("input value = %q, want %q", got, query)
+	}
+	cmd := m.handleKey(keyMsg("enter"))
+	if m.searching {
+		t.Fatal("search input still active after enter")
+	}
+	return cmd
+}
+
+func TestSearchInteraction(t *testing.T) {
+	g, err := parseCSV([]byte("id,name\n1,alpha beta\n2,gamma\n3,beta alpha\n4,BETA\n"), ',', false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := makeSearchModel(g, 60, 12)
+
+	// Typing q inside search must enter text, not quit.
+	m.handleKey(keyMsg("/"))
+	m.handleKey(keyMsg("q"))
+	if !m.searching || m.input.Value() != "q" {
+		t.Fatalf("typing q in search: searching=%v value=%q", m.searching, m.input.Value())
+	}
+	// Esc cancels the input without starting a search.
+	if cmd := m.handleKey(keyMsg("esc")); cmd != nil {
+		t.Errorf("esc while typing should not return a command")
+	}
+	if m.searching || m.query != "" {
+		t.Fatalf("after esc: searching=%v query=%q", m.searching, m.query)
+	}
+
+	cmd := runSearch(t, m, "beta")
+	if !m.searchRunning || m.query != "beta" {
+		t.Fatalf("after submit: running=%v query=%q", m.searchRunning, m.query)
+	}
+	if cmd == nil {
+		t.Fatal("submit returned nil search command")
+	}
+	if !strings.Contains(m.statusText(), "searching") {
+		t.Errorf("status while searching = %q, want searching indicator", m.statusText())
+	}
+
+	msg := cmd()
+	m.Update(msg)
+	if m.searchRunning {
+		t.Error("search still marked running after result")
+	}
+	wantHits := []Pos{{0, 1}, {2, 1}, {3, 1}}
+	if !reflect.DeepEqual(m.matches, wantHits) {
+		t.Fatalf("matches = %v, want %v", m.matches, wantHits)
+	}
+	if len(m.matchSet) != len(wantHits) {
+		t.Fatalf("matchSet size = %d, want %d", len(m.matchSet), len(wantHits))
+	}
+	for _, p := range wantHits {
+		if _, ok := m.matchSet[p]; !ok {
+			t.Errorf("matchSet missing %v", p)
+		}
+	}
+	if m.row != 0 || m.col != 1 {
+		t.Errorf("cursor after search = (%d,%d), want (0,1)", m.row, m.col)
+	}
+	if !strings.Contains(m.statusText(), "3 matches") {
+		t.Errorf("status = %q, want 3 matches", m.statusText())
+	}
+
+	// n and N cycle through matches with wrapping.
+	steps := []struct {
+		key     string
+		wantRow int
+		wantCol int
+	}{
+		{"n", 2, 1},
+		{"n", 3, 1},
+		{"n", 0, 1},
+		{"N", 3, 1},
+		{"N", 2, 1},
+		{"N", 0, 1},
+		{"N", 3, 1},
+	}
+	for i, st := range steps {
+		m.handleKey(keyMsg(st.key))
+		if m.row != st.wantRow || m.col != st.wantCol {
+			t.Fatalf("step %d key %q: cursor = (%d,%d), want (%d,%d)", i, st.key, m.row, m.col, st.wantRow, st.wantCol)
+		}
+	}
+
+	// Starting another search and cancelling keeps the old matches.
+	m.handleKey(keyMsg("/"))
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("zzz")})
+	m.handleKey(keyMsg("esc"))
+	if m.searching || m.query != "beta" || len(m.matches) != len(wantHits) {
+		t.Errorf("esc during typing disturbed active search: searching=%v query=%q matches=%v", m.searching, m.query, m.matches)
+	}
+
+	// Esc in normal mode clears the search.
+	m.handleKey(keyMsg("esc"))
+	if m.query != "" || len(m.matches) != 0 || len(m.matchSet) != 0 || m.searchRunning {
+		t.Errorf("after clear: query=%q matches=%v matchSet=%v running=%v", m.query, m.matches, m.matchSet, m.searchRunning)
+	}
+	if strings.Contains(m.statusText(), "matches") {
+		t.Errorf("status after clear = %q, should not mention matches", m.statusText())
+	}
+	// n/N with no search do nothing.
+	m.moveTo(1, 0)
+	m.handleKey(keyMsg("n"))
+	if m.row != 1 || m.col != 0 {
+		t.Errorf("n without search moved cursor to (%d,%d)", m.row, m.col)
+	}
+}
+
+func TestCaseSensitiveSearchThroughUI(t *testing.T) {
+	g, err := parseCSV([]byte("id,name\n1,alpha beta\n2,BETA\n3,Beta\n"), ',', false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := makeSearchModel(g, 60, 12)
+	cmd := runSearch(t, m, "BETA")
+	if cmd == nil {
+		t.Fatal("no search command")
+	}
+	m.Update(cmd())
+	want := []Pos{{1, 1}}
+	if !reflect.DeepEqual(m.matches, want) {
+		t.Fatalf("matches = %v, want %v", m.matches, want)
+	}
+	if m.row != 1 || m.col != 1 {
+		t.Errorf("cursor = (%d,%d), want (1,1)", m.row, m.col)
+	}
+}
+
+func TestEmptyQueryClearsSearch(t *testing.T) {
+	g, err := parseCSV([]byte("a,b\nx,y\n"), ',', false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := makeSearchModel(g, 60, 12)
+	cmd := runSearch(t, m, "x")
+	m.Update(cmd())
+	if len(m.matches) != 1 {
+		t.Fatalf("setup matches = %v", m.matches)
+	}
+	cmd = runSearch(t, m, "")
+	if cmd != nil {
+		t.Errorf("empty query returned a command")
+	}
+	if m.query != "" || len(m.matches) != 0 || m.searchRunning {
+		t.Errorf("empty query did not clear search: query=%q matches=%v running=%v", m.query, m.matches, m.searchRunning)
+	}
+}
+
+func TestStaleSearchResultsIgnored(t *testing.T) {
+	g, err := parseCSV([]byte("a,b\nfoo,bar\n"), ',', false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := makeSearchModel(g, 60, 12)
+
+	cmd1 := runSearch(t, m, "foo")
+	cmd2 := runSearch(t, m, "bar")
+	if cmd1 == nil || cmd2 == nil {
+		t.Fatal("expected both searches to return commands")
+	}
+
+	// First result arrives after the second search was started.
+	m.Update(cmd1())
+	if !m.searchRunning || m.query != "bar" || len(m.matches) != 0 {
+		t.Fatalf("stale result was applied: running=%v query=%q matches=%v", m.searchRunning, m.query, m.matches)
+	}
+	m.Update(cmd2())
+	if m.searchRunning || !reflect.DeepEqual(m.matches, []Pos{{0, 1}}) {
+		t.Fatalf("current result not applied: running=%v matches=%v", m.searchRunning, m.matches)
+	}
+
+	// Clear while a search is in flight: the late result must be ignored.
+	cmd3 := runSearch(t, m, "foo")
+	m.handleKey(keyMsg("esc"))
+	m.Update(cmd3())
+	if m.query != "" || len(m.matches) != 0 || len(m.matchSet) != 0 || m.searchRunning {
+		t.Errorf("late result leaked after clear: query=%q matches=%v matchSet=%v running=%v", m.query, m.matches, m.matchSet, m.searchRunning)
+	}
+}
+
+func TestSearchZeroMatches(t *testing.T) {
+	g, err := parseCSV([]byte("a,b\nx,y\n"), ',', false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := makeSearchModel(g, 60, 12)
+	m.moveTo(0, 1)
+	cmd := runSearch(t, m, "notfound")
+	m.Update(cmd())
+	if len(m.matches) != 0 || m.searchRunning {
+		t.Fatalf("matches=%v running=%v, want none and not running", m.matches, m.searchRunning)
+	}
+	if m.row != 0 || m.col != 1 {
+		t.Errorf("cursor moved on zero matches: (%d,%d)", m.row, m.col)
+	}
+	if !strings.Contains(m.statusText(), "0 matches") {
+		t.Errorf("status = %q, want 0 matches", m.statusText())
+	}
+}
