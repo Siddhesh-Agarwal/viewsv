@@ -196,11 +196,23 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 		return b.String()
 	}
 	b.WriteString(styleSep.Render("│"))
+	var cb *cachedBlock
+	if m.cache != nil {
+		cb = m.cache.lookup(r)
+	}
+	var record []string
+	loaded := false
+	if cb != nil {
+		row := r - cb.Ref.StartRow
+		if row >= 0 && row < len(cb.Rows) {
+			record = cb.Rows[row]
+			loaded = true
+		}
+	}
 	for i, sp := range spans {
 		if i > 0 {
 			b.WriteString(styleSep.Render("│"))
 		}
-		value, loaded := m.cellAt(r, sp.col)
 		isCurrent := r == m.row && sp.col == m.col
 		if !loaded {
 			cell := " " + padRight("…", sp.width) + " "
@@ -211,9 +223,14 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 			}
 			continue
 		}
+		value := ""
+		if sp.col >= 0 && sp.col < len(record) {
+			value = record[sp.col]
+		}
 		text := padRight(sanitize(value), sp.width)
 		cell := " " + text + " "
-		isMatch := m.isMatch(Pos{Row: r, Col: sp.col})
+		_, isMatch := cb.flags[Pos{Row: r, Col: sp.col}]
+		isMatch = isMatch && cb.flagsSeq == m.searchSeq
 		switch {
 		case isCurrent && isMatch:
 			b.WriteString(styleCurrentMatch.Render(cell))
@@ -255,9 +272,16 @@ func (m *Model) statusText() string {
 	}
 	nRows := m.meta.Rows
 	if nRows == 0 {
-		parts = append(parts, "0 rows", fmt.Sprintf("%d cols", m.meta.Cols))
+		if !m.meta.Indexing {
+			parts = append(parts, "0 rows")
+		}
+		parts = append(parts, fmt.Sprintf("%d cols", m.meta.Cols))
 	} else {
-		parts = append(parts, fmt.Sprintf("row %d/%d", m.row+1, nRows))
+		if m.meta.Indexing {
+			parts = append(parts, fmt.Sprintf("row %d", m.row+1))
+		} else {
+			parts = append(parts, fmt.Sprintf("row %d/%d", m.row+1, nRows))
+		}
 		if m.meta.Cols > 0 {
 			parts = append(parts, fmt.Sprintf("col %d/%d", m.col+1, m.meta.Cols))
 		}

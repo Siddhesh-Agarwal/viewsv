@@ -38,6 +38,13 @@ func newBlockCache(budget int) *blockCache {
 }
 
 func (c *blockCache) add(b dataBlock) *cachedBlock {
+	return c.addProtected(b, 0, 0)
+}
+
+// addProtected adds b and evicts least-recently-used blocks outside the
+// protected row range. Protected blocks may exceed the budget together; this
+// prevents a visible viewport from continually evicting and reloading itself.
+func (c *blockCache) addProtected(b dataBlock, protectStart, protectEnd int) *cachedBlock {
 	start := b.Ref.StartRow
 	if old, ok := c.blocks[start]; ok {
 		c.usedBytes -= old.bytes
@@ -56,7 +63,9 @@ func (c *blockCache) add(b dataBlock) *cachedBlock {
 	for c.usedBytes > c.budget && len(c.blocks) > 1 {
 		var victim *cachedBlock
 		for _, candidate := range c.blocks {
-			if candidate == cb {
+			candidateStart := candidate.Ref.StartRow
+			candidateEnd := candidateStart + candidate.Ref.Rows
+			if candidate == cb || (candidateStart < protectEnd && candidateEnd > protectStart) {
 				continue
 			}
 			if victim == nil || candidate.used < victim.used {

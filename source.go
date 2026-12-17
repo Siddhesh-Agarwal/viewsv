@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 )
@@ -42,11 +43,12 @@ func (t *tempFile) Close() error {
 
 // input is a random-access byte source backed by a file or spooled stdin.
 type input struct {
-	file   *os.File  // regular input file or temp backing file
-	size   int64     // snapshot size; -1 when unknown (stdin)
-	stream io.Reader // regular: SectionReader; stdin: TeeReader into backing file
-	temp   *tempFile // non-nil only for stdin backing
-	closed bool
+	file         *os.File  // regular input file or temp backing file
+	size         int64     // snapshot size; -1 when unknown (streamed input)
+	stream       io.Reader // regular: SectionReader; streamed: TeeReader into backing file
+	temp         *tempFile // non-nil only for streamed backing
+	streamSource *os.File  // non-regular path to close with the spooled input
+	closed       bool
 }
 
 func openFileInput(path string) (*input, error) {
@@ -58,6 +60,19 @@ func openFileInput(path string) (*input, error) {
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	if info.IsDir() {
+		f.Close()
+		return nil, fmt.Errorf("%s: is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		in, err := newStdinInput(f)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		in.streamSource = f
+		return in, nil
 	}
 	size := info.Size()
 	return &input{
@@ -96,14 +111,23 @@ func (in *input) Size() (int64, bool) {
 	return in.size, true
 }
 
-// Close is idempotent, closing the temp/backing file.
+// Close is idempotent, closing the temp/backing file and any original
+// non-regular stream descriptor.
 func (in *input) Close() error {
 	if in.closed {
 		return nil
 	}
 	in.closed = true
+	var err error
 	if in.temp != nil {
-		return in.temp.Close()
+		err = in.temp.Close()
+	} else {
+		err = in.file.Close()
 	}
-	return in.file.Close()
+	if in.streamSource != nil {
+		if closeErr := in.streamSource.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	return err
 }

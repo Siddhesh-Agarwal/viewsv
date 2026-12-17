@@ -93,6 +93,10 @@ func TestLazyModelInitialScreenAndIndexingGate(t *testing.T) {
 	if !strings.Contains(ansi.Strip(m.View()), "r0") || !strings.Contains(ansi.Strip(m.View()), "indexing") {
 		t.Fatalf("initial view:\n%s", ansi.Strip(m.View()))
 	}
+	indexingStatus := m.statusText()
+	if !strings.Contains(indexingStatus, "row 1") || strings.Contains(indexingStatus, "row 1/") {
+		t.Fatalf("indexing status = %q, want row position without partial total", indexingStatus)
+	}
 	m.handleKey(keyMsg("G"))
 	if m.row != 0 {
 		t.Fatalf("G moved cursor during indexing to %d", m.row)
@@ -248,6 +252,97 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 	assertScreen(t, m.View(), 80, 10)
 	if !strings.Contains(ansi.Strip(m.View()), "r0") {
 		t.Fatalf("row 0 not visible after reload:\n%s", ansi.Strip(m.View()))
+	}
+}
+
+func TestLazyModelVisibleBlocksExceedingCacheTerminate(t *testing.T) {
+	lim := defaultLimits()
+	lim.blockMaxRows = 1
+	lim.cacheBytes = 1
+	m := newLoadedModel(t, "a\nr0\nr1\nr2\nr3\nr4\n", ',', false, 40, 8, lim)
+	m.cache.clear()
+
+	cmd := m.ensureLoadCmd()
+	loads := 0
+	for cmd != nil {
+		if loads >= 2*m.meta.Rows {
+			t.Fatal("visible block loads did not terminate; cache is evicting visible blocks")
+		}
+		msg := cmd()
+		if _, ok := msg.(blockMsg); !ok {
+			t.Fatalf("load command message = %T, want blockMsg", msg)
+		}
+		_, cmd = m.Update(msg)
+		loads++
+	}
+	if loads != m.meta.Rows {
+		t.Fatalf("load count = %d, want %d", loads, m.meta.Rows)
+	}
+	for row := 0; row < m.meta.Rows; row++ {
+		value, loaded := m.cellAt(row, 0)
+		want := fmt.Sprintf("r%d", row)
+		if !loaded || value != want {
+			t.Fatalf("visible row %d = %q, loaded=%v; want %q, true", row, value, loaded, want)
+		}
+	}
+	plain := ansi.Strip(m.View())
+	for row := 0; row < m.meta.Rows; row++ {
+		if want := fmt.Sprintf("r%d", row); !strings.Contains(plain, want) {
+			t.Fatalf("visible row value %q missing from view:\n%s", want, plain)
+		}
+	}
+}
+
+func TestLazyModelIgnoresOffscreenBlockResult(t *testing.T) {
+	var input strings.Builder
+	input.WriteString("a\n")
+	for row := 0; row < 20; row++ {
+		fmt.Fprintf(&input, "r%d\n", row)
+	}
+	lim := defaultLimits()
+	lim.blockMaxRows = 1
+	m := newLoadedModel(t, input.String(), ',', false, 40, 6, lim)
+	stale, err := m.store.loadBlock(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.cache.clear()
+	m.moveTo(10, 0)
+	for row := m.topRow; row <= m.row; row++ {
+		block, err := m.store.loadBlock(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.cache.add(block)
+	}
+	m.pendingLoadRow = 0
+
+	_, next := m.Update(blockMsg{row: 0, block: stale})
+	if m.pendingLoadRow != -1 {
+		t.Fatalf("pendingLoadRow = %d, want -1", m.pendingLoadRow)
+	}
+	if block := m.cache.lookup(0); block != nil {
+		t.Fatalf("off-screen block was cached: %+v", block.Ref)
+	}
+	if next != nil {
+		t.Fatal("unexpected command with every visible block already cached")
+	}
+}
+
+func TestLazyModelScanStopsAfterLoadError(t *testing.T) {
+	m := newLoadedModel(t, "a\nr0\nr1\n", ',', false, 40, 6, defaultLimits())
+	before := m.meta
+	m.loadErr = errors.New("block load failed")
+
+	_, cmd := m.Update(scannedMsg{res: scanResult{
+		Snapshot: tableSnapshot{Rows: 999, Indexing: true},
+		Done:     false,
+	}})
+	if cmd != nil {
+		t.Fatal("scannedMsg scheduled more work after loadErr")
+	}
+	if m.meta.Rows != before.Rows {
+		t.Fatalf("scannedMsg changed rows after loadErr to %d, want %d", m.meta.Rows, before.Rows)
 	}
 }
 

@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -288,6 +291,78 @@ func TestStoreSearchExactCountWhileSpilled(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStoreSearchRegularFileSnapshot(t *testing.T) {
+	const original = "a,b\nfirst,needle\nsecond,y\n"
+	const originalSize = int64(len(original))
+	newIndexedFileStore := func(t *testing.T) (*tableStore, string) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "data.csv")
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lim := defaultLimits()
+		st, err := openTable(tableOptions{file: path, filename: "data.csv", limits: lim})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.close() })
+		drainStore(t, st, lim)
+		return st, path
+	}
+
+	t.Run("append is outside snapshot", func(t *testing.T) {
+		st, path := newIndexedFileStore(t)
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, "third,needle\n"); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		hits, err := st.search(context.Background(), "needle", defaultLimits().hitMemBytes)
+		if err != nil {
+			t.Fatalf("search after append: %v", err)
+		}
+		t.Cleanup(func() { hits.close() })
+		if hits.count() != 1 {
+			t.Fatalf("search after append count = %d, want 1 from size snapshot", hits.count())
+		}
+		flags, err := hits.flagsForRows(0, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[Pos]struct{}{{Row: 0, Col: 1}: {}}
+		if !reflect.DeepEqual(flags, want) {
+			t.Fatalf("search after append flags = %#v, want %#v", flags, want)
+		}
+	})
+
+	t.Run("record boundary truncation is an error", func(t *testing.T) {
+		st, path := newIndexedFileStore(t)
+		truncated := "a,b\nfirst,needle\n"
+		if len(truncated) >= int(originalSize) {
+			t.Fatal("invalid truncation fixture")
+		}
+		if err := os.Truncate(path, int64(len(truncated))); err != nil {
+			t.Fatal(err)
+		}
+
+		hits, err := st.search(context.Background(), "needle", defaultLimits().hitMemBytes)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("search after truncation error = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if hits != nil {
+			hits.close()
+			t.Fatal("search after truncation returned a hit list")
+		}
+	})
 }
 
 func TestStoreSearchCancelAndGate(t *testing.T) {

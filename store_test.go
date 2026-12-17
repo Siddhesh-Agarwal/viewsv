@@ -181,6 +181,41 @@ func TestStoreScanMatchesEagerParser(t *testing.T) {
 	}
 }
 
+func TestStoreSniffDelimiterTrimsPartialSampleRecord(t *testing.T) {
+	wideRow := func(prefix string) string {
+		return prefix + strings.Repeat("x", 7000-len(prefix)-1) + "\n"
+	}
+	var input strings.Builder
+	for row := 0; row < 8; row++ {
+		input.WriteString(wideRow("a,b,c;"))
+	}
+	input.WriteString(wideRow("a;"))
+	if input.Len() != 9*7000 {
+		t.Fatalf("complete records occupy %d bytes, want %d", input.Len(), 9*7000)
+	}
+	// The 64 KiB boundary falls in this record after its commas but before its
+	// semicolon. Eager sniffing trims that partial record; without the extra
+	// peeked byte, lazy sniffing incorrectly lets it break the semicolon mode.
+	input.WriteString("a,b,c" + strings.Repeat("z", sniffSampleBytes) + ";later\n")
+	data := input.String()
+	want := resolveDelimiter(0, "data.txt", []byte(data))
+	if want != ';' {
+		t.Fatalf("eager delimiter = %q, want semicolon for fixture", want)
+	}
+
+	lim := defaultLimits()
+	st, err := openTable(tableOptions{
+		filename: "data.txt", limits: lim, stdin: strings.NewReader(data),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.close() })
+	if st.delim != want {
+		t.Fatalf("lazy delimiter = %q, want eager delimiter %q", st.delim, want)
+	}
+}
+
 func TestStoreProvisionalThenFinalLayout(t *testing.T) {
 	lim := defaultLimits()
 	lim.blockMaxRows, lim.scanBatchRows = 1, 1
@@ -237,6 +272,29 @@ func TestStoreReloadsBlocksWithQuotedNewlinesBOMAndRaggedRows(t *testing.T) {
 	for _, row := range []int{final.Rows, final.Rows + 5} {
 		if _, err := st.loadBlock(row); err == nil {
 			t.Errorf("loadBlock(%d) = nil error, want error", row)
+		}
+	}
+}
+
+func TestStoreScannedBlocksKeepRawRaggedRecords(t *testing.T) {
+	lim := defaultLimits()
+	lim.blockMaxRows = 1
+	st := mustOpenStore(t, "a,b,c\n1\n2,3\n", false, lim)
+	blocks, final := drainStore(t, st, lim)
+	if final.Cols != 3 || len(blocks) != 2 {
+		t.Fatalf("final cols = %d, blocks = %d; want 3 and 2", final.Cols, len(blocks))
+	}
+	want := [][]string{{"1"}, {"2", "3"}}
+	for row, block := range blocks {
+		if len(block.Rows) != 1 || !reflect.DeepEqual(block.Rows[0], want[row]) {
+			t.Fatalf("scanned block %d rows = %#v, want raw record %#v", row, block.Rows, want[row])
+		}
+		loaded, err := st.loadBlock(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(loaded.Rows, block.Rows) {
+			t.Fatalf("loaded block %d rows = %#v, scanned rows = %#v", row, loaded.Rows, block.Rows)
 		}
 	}
 }

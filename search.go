@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/csv"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -74,40 +73,34 @@ func (s *tableStore) search(ctx context.Context, query string, memLimit int) (*h
 	}
 	file := s.in.file
 	baseOffset := s.baseOffset
+	totalBytes := s.totalBytes
+	expectedRows := s.publishedRows
+	expectHeader := !s.noHeader && s.cols > 0
 	delim := s.delim
-	noHeader := s.noHeader
-	displayName := s.displayName
-	isStdin := s.isStdin
 	s.mu.Unlock()
 
-	wrapErr := func(err error) error {
-		var pe *csv.ParseError
-		if errors.As(err, &pe) {
-			return fmt.Errorf("%s: parse CSV: %w", displayName, err)
-		}
-		if isStdin {
-			return fmt.Errorf("reading stdin: %w", err)
-		}
-		return fmt.Errorf("%s: %w", displayName, err)
-	}
-
 	// Read from the backing file at baseOffset so a leading UTF-8 BOM is
-	// skipped and each search has its own cursor.
-	sr := io.NewSectionReader(file, baseOffset, int64(1)<<62)
+	// skipped and each search has its own cursor. Regular files are bounded to
+	// the size snapshot taken when they were opened.
+	length := int64(1) << 62
+	if totalBytes >= 0 {
+		length = max(int64(0), totalBytes-baseOffset)
+	}
+	sr := io.NewSectionReader(file, baseOffset, length)
 	r := csv.NewReader(sr)
 	r.Comma = delim
 	r.FieldsPerRecord = -1
 	r.LazyQuotes = true
 
 	hits := newHitList(memLimit)
-	if !noHeader {
+	if expectHeader {
 		_, err := r.Read()
 		if err == io.EOF {
-			return hits, nil
+			err = io.ErrUnexpectedEOF
 		}
 		if err != nil {
 			hits.close()
-			return nil, wrapErr(err)
+			return nil, s.wrapScanError(err)
 		}
 	}
 
@@ -120,11 +113,15 @@ func (s *tableStore) search(ctx context.Context, query string, memLimit int) (*h
 		}
 		rec, err := r.Read()
 		if err == io.EOF {
+			if row < expectedRows {
+				hits.close()
+				return nil, s.wrapScanError(io.ErrUnexpectedEOF)
+			}
 			break
 		}
 		if err != nil {
 			hits.close()
-			return nil, wrapErr(err)
+			return nil, s.wrapScanError(err)
 		}
 		for c, value := range rec {
 			if cellMatches(value, query, sensitive) {

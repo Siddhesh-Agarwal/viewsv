@@ -313,12 +313,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, batch(cmds...)
 
 	case scannedMsg:
+		if m.loadErr != nil || m.closed {
+			return m, nil
+		}
 		m.applyScan(msg.res)
 		if msg.res.Err != nil {
 			m.loadErr = msg.res.Err
 		}
 		var cmds []tea.Cmd
-		if msg.res.Err == nil && !msg.res.Done {
+		if m.loadErr == nil && !m.closed && msg.res.Err == nil && !msg.res.Done {
 			cmds = append(cmds, scanCmd(m.store, m.lim.scanBatchRows))
 		}
 		cmds = append(cmds, m.ensureLoadCmd(), m.ensureFlagsCmd())
@@ -330,14 +333,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loadErr = msg.err
 			return m, nil
 		}
-		cb := m.cache.add(msg.block)
-		if m.hits != nil && !m.hitsSpilled {
-			start := cb.Ref.StartRow
-			flags, err := m.hits.flagsForRows(start, start+cb.Ref.Rows)
-			if err != nil {
-				m.searchErr = err.Error()
-			} else {
-				m.cache.setFlags(start, m.searchSeq, flags)
+		if m.closed {
+			return m, nil
+		}
+		visStart, visEnd := m.visibleRowRange()
+		blockStart := msg.block.Ref.StartRow
+		blockEnd := blockStart + msg.block.Ref.Rows
+		if blockStart < visEnd && blockEnd > visStart {
+			m.cache.addProtected(msg.block, visStart, visEnd)
+			if m.hits != nil && !m.hitsSpilled {
+				flags, err := m.hits.flagsForRows(blockStart, blockEnd)
+				if err != nil {
+					m.searchErr = err.Error()
+				} else {
+					m.cache.setFlags(blockStart, m.searchSeq, flags)
+				}
 			}
 		}
 		return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
@@ -427,17 +437,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) visibleRowRange() (int, int) {
+	return m.topRow, min(m.topRow+m.rowsHeight(), m.meta.Rows)
+}
+
 // applyScan installs the latest metadata snapshot, caches any returned blocks
 // intersecting the visible viewport, and clamps the cursor to known rows.
 func (m *Model) applyScan(res scanResult) {
 	m.meta = res.Snapshot
-	start := m.topRow
-	end := m.topRow + m.rowsHeight()
+	start, end := m.visibleRowRange()
 	for _, b := range res.Blocks {
 		bStart := b.Ref.StartRow
 		bEnd := bStart + b.Ref.Rows
 		if bEnd > start && bStart < end {
-			m.cache.add(b)
+			m.cache.addProtected(b, start, end)
 		}
 	}
 	m.syncViewport()

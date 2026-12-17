@@ -11,7 +11,7 @@ import (
 )
 
 type limits struct {
-	initialScanRows    int // 128
+	initialScanRows    int // 128; keep >= blockMaxRows so the first non-EOF scan publishes a block
 	scanBatchRows      int // 512
 	blockMaxRows       int // 128
 	blockMaxBytes      int // 1 << 20
@@ -153,7 +153,9 @@ func openTable(opts tableOptions) (*tableStore, error) {
 	} else if d, ok := delimiterFromFilename(opts.file); ok {
 		delim = d
 	} else {
-		sample, err := br.Peek(sniffSampleBytes)
+		// Peek one byte past the sniffing limit so sniffDelimiter can trim the
+		// partial record at the boundary just like the eager resolver.
+		sample, err := br.Peek(sniffSampleBytes + 1)
 		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
 			in.Close()
 			return nil, sourceErr(err)
@@ -364,13 +366,7 @@ func (s *tableStore) scan(maxRows int) scanResult {
 		if err := s.ix.append(ref); err != nil {
 			return err
 		}
-		padded := make([][]string, len(s.curRows))
-		for i, rec := range s.curRows {
-			row := make([]string, s.cols)
-			copy(row, rec)
-			padded[i] = row
-		}
-		blocks = append(blocks, dataBlock{Ref: ref, Rows: padded})
+		blocks = append(blocks, dataBlock{Ref: ref, Rows: s.curRows})
 		s.publishedRows += ref.Rows
 		s.curRows = nil
 		s.curBytes = 0
