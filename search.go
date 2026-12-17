@@ -1,6 +1,11 @@
 package main
 
 import (
+	"context"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"unicode"
 )
@@ -22,6 +27,14 @@ func isCaseSensitiveQuery(query string) bool {
 	return false
 }
 
+func cellMatches(value, query string, sensitive bool) bool {
+	if !sensitive {
+		value = strings.ToLower(value)
+		query = strings.ToLower(query)
+	}
+	return strings.Contains(value, query)
+}
+
 // searchGrid returns all data cells containing query, in row-major order.
 // Header cells are not searched.
 func searchGrid(g *Grid, query string) []Pos {
@@ -29,23 +42,101 @@ func searchGrid(g *Grid, query string) []Pos {
 		return nil
 	}
 	sensitive := isCaseSensitiveQuery(query)
-	needle := query
-	if !sensitive {
-		needle = strings.ToLower(query)
-	}
 	var hits []Pos
 	for r, row := range g.Rows {
 		for c := 0; c < g.Cols && c < len(row); c++ {
-			hay := row[c]
-			if !sensitive {
-				hay = strings.ToLower(hay)
-			}
-			if strings.Contains(hay, needle) {
+			if cellMatches(row[c], query, sensitive) {
 				hits = append(hits, Pos{Row: r, Col: c})
 			}
 		}
 	}
 	return hits
+}
+
+// search streams the backing file and returns all data cells matching query.
+// The store must not be closed and its scan must have reached EOF.
+func (s *tableStore) search(ctx context.Context, query string, memLimit int) (*hitList, error) {
+	if query == "" {
+		return newHitList(memLimit), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errTableStoreClosed
+	}
+	if !s.done {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("search: table scan not complete")
+	}
+	file := s.in.file
+	baseOffset := s.baseOffset
+	delim := s.delim
+	noHeader := s.noHeader
+	displayName := s.displayName
+	isStdin := s.isStdin
+	s.mu.Unlock()
+
+	wrapErr := func(err error) error {
+		var pe *csv.ParseError
+		if errors.As(err, &pe) {
+			return fmt.Errorf("%s: parse CSV: %w", displayName, err)
+		}
+		if isStdin {
+			return fmt.Errorf("reading stdin: %w", err)
+		}
+		return fmt.Errorf("%s: %w", displayName, err)
+	}
+
+	// Read from the backing file at baseOffset so a leading UTF-8 BOM is
+	// skipped and each search has its own cursor.
+	sr := io.NewSectionReader(file, baseOffset, int64(1)<<62)
+	r := csv.NewReader(sr)
+	r.Comma = delim
+	r.FieldsPerRecord = -1
+	r.LazyQuotes = true
+
+	hits := newHitList(memLimit)
+	if !noHeader {
+		_, err := r.Read()
+		if err == io.EOF {
+			return hits, nil
+		}
+		if err != nil {
+			hits.close()
+			return nil, wrapErr(err)
+		}
+	}
+
+	sensitive := isCaseSensitiveQuery(query)
+	row := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			hits.close()
+			return nil, err
+		}
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			hits.close()
+			return nil, wrapErr(err)
+		}
+		for c, value := range rec {
+			if cellMatches(value, query, sensitive) {
+				if err := hits.append(Pos{Row: row, Col: c}); err != nil {
+					hits.close()
+					return nil, err
+				}
+			}
+		}
+		row++
+	}
+	return hits, nil
 }
 
 // firstMatchFrom returns the first match at or after (row, col) in row-major
