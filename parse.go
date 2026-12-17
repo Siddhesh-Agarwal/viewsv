@@ -11,7 +11,10 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
-const defaultDelimiter = ','
+const (
+	defaultDelimiter = ','
+	sniffSampleBytes = 64 * 1024
+)
 
 // Grid is a parsed table. Header always has length Cols; every data row is
 // padded or kept to exactly Cols fields.
@@ -102,10 +105,9 @@ func resolveDelimiter(override rune, filename string, data []byte) rune {
 // count (at least two fields) over the first records of the file.
 func sniffDelimiter(data []byte) rune {
 	data = stripBOM(data)
-	const maxSample = 64 * 1024
 	sample := data
-	if len(sample) > maxSample {
-		sample = sample[:maxSample]
+	if len(sample) > sniffSampleBytes {
+		sample = sample[:sniffSampleBytes]
 		if i := bytes.LastIndexByte(sample, '\n'); i >= 0 {
 			sample = sample[:i+1]
 		}
@@ -225,6 +227,33 @@ func sanitize(s string) string {
 
 func displayWidth(s string) int {
 	return runewidth.StringWidth(s)
+}
+
+// widthsFor measures every column, capping widths at maxWidth cells with a
+// minimum of 1. Missing header cells and missing row fields count as empty.
+func widthsFor(header []string, rows [][]string, cols, maxWidth int) []int {
+	widths := make([]int, cols)
+	for c := 0; c < cols; c++ {
+		w := 0
+		if c < len(header) {
+			w = displayWidth(sanitize(header[c]))
+		}
+		for r := range rows {
+			if c < len(rows[r]) {
+				if cw := displayWidth(sanitize(rows[r][c])); cw > w {
+					w = cw
+				}
+			}
+		}
+		if w > maxWidth {
+			w = maxWidth
+		}
+		if w < 1 {
+			w = 1
+		}
+		widths[c] = w
+	}
+	return widths
 }
 
 // truncate shortens s to at most width terminal cells, ending with an ellipsis

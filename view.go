@@ -21,25 +21,7 @@ type colSpan struct {
 
 // columnWidths measures every column, capped at maxWidth cells.
 func columnWidths(g *Grid, maxWidth int) []int {
-	widths := make([]int, g.Cols)
-	for c := 0; c < g.Cols; c++ {
-		w := displayWidth(sanitize(g.Header[c]))
-		for r := range g.Rows {
-			if c < len(g.Rows[r]) {
-				if cw := displayWidth(sanitize(g.Rows[r][c])); cw > w {
-					w = cw
-				}
-			}
-		}
-		if w > maxWidth {
-			w = maxWidth
-		}
-		if w < 1 {
-			w = 1
-		}
-		widths[c] = w
-	}
-	return widths
+	return widthsFor(g.Header, g.Rows, g.Cols, maxWidth)
 }
 
 // padRight truncates s if needed and pads it with spaces to width cells.
