@@ -1,4 +1,4 @@
-package main
+package table
 
 import (
 	"bytes"
@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/mattn/go-runewidth"
 )
 
 const (
@@ -29,10 +27,10 @@ func stripBOM(data []byte) []byte {
 	return bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 }
 
-// parseCSV parses delimiter-separated data with encoding/csv. When noHeader is
+// ParseCSV parses delimiter-separated data with encoding/csv. When noHeader is
 // true the first record is data and spreadsheet-style labels (A, B, ...) are
 // generated for the header row.
-func parseCSV(data []byte, delim rune, noHeader bool) (*Grid, error) {
+func ParseCSV(data []byte, delim rune, noHeader bool) (*Grid, error) {
 	data = stripBOM(data)
 	r := csv.NewReader(bytes.NewReader(data))
 	r.Comma = delim
@@ -160,8 +158,8 @@ func validDelim(r rune) bool {
 	return r != 0 && r != '"' && r != '\r' && r != '\n' && utf8.ValidRune(r) && r != utf8.RuneError
 }
 
-// parseDelimiterFlag parses the -d value: a single rune, `\t`, or "tab".
-func parseDelimiterFlag(s string) (rune, error) {
+// ParseDelimiterFlag parses the -d value: a single rune, `\t`, or "tab".
+func ParseDelimiterFlag(s string) (rune, error) {
 	if s == `\t` || strings.EqualFold(s, "tab") {
 		return '\t', nil
 	}
@@ -191,133 +189,4 @@ func columnLabel(i int) string {
 		i = i/26 - 1
 	}
 	return string(b)
-}
-
-// sanitize makes a cell safe to print: valid UTF-8, control characters and
-// line/paragraph separators shown as visible escapes.
-func sanitize(s string) string {
-	s = strings.ToValidUTF8(s, "\uFFFD")
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r < 0x20:
-			b.WriteByte('^')
-			b.WriteByte(byte(r + '@'))
-		case r == 0x7f:
-			b.WriteString("^?")
-		case r >= 0x80 && r <= 0x9f:
-			fmt.Fprintf(&b, "\\u%04x", r)
-		case r == '\u2028':
-			b.WriteString(`\u2028`)
-		case r == '\u2029':
-			b.WriteString(`\u2029`)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-func displayWidth(s string) int {
-	return runewidth.StringWidth(s)
-}
-
-// widthsFor measures every column, capping widths at maxWidth cells with a
-// minimum of 1. Missing header cells and missing row fields count as empty.
-func widthsFor(header []string, rows [][]string, cols, maxWidth int) []int {
-	widths := make([]int, cols)
-	for c := 0; c < cols; c++ {
-		w := 0
-		if c < len(header) {
-			w = displayWidth(sanitize(header[c]))
-		}
-		for r := range rows {
-			if c < len(rows[r]) {
-				if cw := displayWidth(sanitize(rows[r][c])); cw > w {
-					w = cw
-				}
-			}
-		}
-		if w > maxWidth {
-			w = maxWidth
-		}
-		if w < 1 {
-			w = 1
-		}
-		widths[c] = w
-	}
-	return widths
-}
-
-// truncate shortens s to at most width terminal cells, ending with an ellipsis
-// when content is cut. It never splits a wide character or grapheme cluster.
-func truncate(s string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	if displayWidth(s) <= width {
-		return s
-	}
-	return runewidth.Truncate(s, width, "…")
-}
-
-// wrapText hard-wraps s to the given cell width, preserving any newlines.
-func wrapText(s string, width int) []string {
-	if width <= 0 || s == "" {
-		return []string{s}
-	}
-	return strings.Split(runewidth.Wrap(s, width), "\n")
-}
-
-// wrapWords wraps prose at word boundaries, falling back to hard wrapping for
-// words wider than width. Existing whitespace is collapsed.
-func wrapWords(s string, width int) []string {
-	if width <= 0 {
-		return []string{s}
-	}
-	words := strings.Fields(s)
-	if len(words) == 0 {
-		return []string{""}
-	}
-	var lines []string
-	cur := ""
-	for _, word := range words {
-		ww := displayWidth(word)
-		if ww > width {
-			if cur != "" {
-				lines = append(lines, cur)
-				cur = ""
-			}
-			parts := wrapText(word, width)
-			if len(parts) > 1 {
-				lines = append(lines, parts[:len(parts)-1]...)
-			}
-			cur = parts[len(parts)-1]
-			continue
-		}
-		if cur == "" {
-			cur = word
-			continue
-		}
-		if displayWidth(cur)+1+ww <= width {
-			cur += " " + word
-		} else {
-			lines = append(lines, cur)
-			cur = word
-		}
-	}
-	if cur != "" {
-		lines = append(lines, cur)
-	}
-	if len(lines) == 0 {
-		return []string{""}
-	}
-	return lines
 }

@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"bytes"
@@ -11,6 +11,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
 )
 
 func assertScreen(t *testing.T, out string, w, h int) []string {
@@ -27,40 +29,13 @@ func assertScreen(t *testing.T, out string, w, h int) []string {
 	return lines
 }
 
-func TestColumnWidths(t *testing.T) {
-	g, err := parseCSV([]byte("name,note,wide,\nAlice,"+strings.Repeat("x", 100)+",東京,\n"), ',', false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := columnWidths(g, maxColWidth)
-	want := []int{5, maxColWidth, 4, 1}
-	if len(got) != len(want) {
-		t.Fatalf("columnWidths = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("width[%d] = %d, want %d", i, got[i], want[i])
-		}
-	}
-
-	// Escaped control characters count toward display width.
-	g2, err := parseCSV([]byte("a,b\n\x1b,x\n"), ',', false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got2 := columnWidths(g2, maxColWidth)
-	if got2[0] != 2 { // "^[" is two cells
-		t.Errorf("escaped control width = %d, want 2", got2[0])
-	}
-}
-
 func TestTableViewInvariantsAndEscaping(t *testing.T) {
 	long := strings.Repeat("abcdefghij", 8)
 	csv := "name,note,big\n" +
 		"Alice,\"hello, world\"," + long + "\n" +
 		"Bob,東京,\"line1\nline2\"\n" +
 		"Carol,ctrl\x01esc\x1b,ok\n"
-	m := newLoadedModel(t, csv, ',', false, 100, 10, defaultLimits())
+	m := newLoadedModel(t, csv, ',', false, 100, 10, table.DefaultLimits())
 
 	out := m.View()
 	lines := assertScreen(t, out, 100, 10)
@@ -111,7 +86,7 @@ func TestViewRendersOnlyVisibleWindow(t *testing.T) {
 		}
 		b.WriteByte('\n')
 	}
-	m := newLoadedModel(t, b.String(), ',', false, 40, 8, defaultLimits())
+	m := newLoadedModel(t, b.String(), ',', false, 40, 8, table.DefaultLimits())
 
 	plain := ansi.Strip(m.View())
 	if !strings.Contains(plain, "r1c1") || !strings.Contains(plain, "col1") {
@@ -144,7 +119,7 @@ func TestViewRendersOnlyVisibleWindow(t *testing.T) {
 }
 
 func TestEmptyAndHeaderOnlyViews(t *testing.T) {
-	empty := newLoadedModel(t, "", ',', false, 50, 8, defaultLimits())
+	empty := newLoadedModel(t, "", ',', false, 50, 8, table.DefaultLimits())
 	out := empty.View()
 	lines := assertScreen(t, out, 50, 8)
 	plain := ansi.Strip(out)
@@ -155,7 +130,7 @@ func TestEmptyAndHeaderOnlyViews(t *testing.T) {
 		t.Errorf("empty status = %q", ansi.Strip(lines[len(lines)-1]))
 	}
 
-	headerOnly := newLoadedModel(t, "a,b\n", ',', false, 50, 8, defaultLimits())
+	headerOnly := newLoadedModel(t, "a,b\n", ',', false, 50, 8, table.DefaultLimits())
 	out = headerOnly.View()
 	lines = assertScreen(t, out, 50, 8)
 	plain = ansi.Strip(out)
@@ -163,7 +138,7 @@ func TestEmptyAndHeaderOnlyViews(t *testing.T) {
 		t.Errorf("header-only view:\n%s", plain)
 	}
 
-	noHeader := newLoadedModel(t, "1,2\n3,4\n", ',', true, 50, 8, defaultLimits())
+	noHeader := newLoadedModel(t, "1,2\n3,4\n", ',', true, 50, 8, table.DefaultLimits())
 	plain = ansi.Strip(noHeader.View())
 	if !strings.Contains(ansi.Strip(strings.Split(plain, "\n")[0]), "A") ||
 		!strings.Contains(ansi.Strip(strings.Split(plain, "\n")[0]), "B") {
@@ -172,7 +147,7 @@ func TestEmptyAndHeaderOnlyViews(t *testing.T) {
 }
 
 func TestLoadingAndErrorViews(t *testing.T) {
-	loading := newModel("", "data.csv", ',', false)
+	loading := NewModel("", "data.csv", ',', false)
 	loading.termW, loading.termH = 40, 10
 	out := loading.View()
 	assertScreen(t, out, 40, 10)
@@ -180,7 +155,7 @@ func TestLoadingAndErrorViews(t *testing.T) {
 		t.Errorf("loading view = %q", ansi.Strip(out))
 	}
 
-	m := newLoadedModel(t, "", ',', false, 40, 10, defaultLimits())
+	m := newLoadedModel(t, "", ',', false, 40, 10, table.DefaultLimits())
 	m.loadErr = errors.New("open missing.csv: no such file or directory")
 	out = m.View()
 	assertScreen(t, out, 40, 10)
@@ -194,7 +169,7 @@ func TestLoadingAndErrorViews(t *testing.T) {
 }
 
 func TestSmallAndNarrowTerminals(t *testing.T) {
-	m := newLoadedModel(t, "name,note\nAlice,"+strings.Repeat("x", 100)+"\n", ',', false, 10, 4, defaultLimits())
+	m := newLoadedModel(t, "name,note\nAlice,"+strings.Repeat("x", 100)+"\n", ',', false, 10, 4, table.DefaultLimits())
 	out := m.View()
 	if strings.Contains(out, "\n") {
 		t.Errorf("too-small terminal should render a single line, got %q", out)
@@ -238,7 +213,7 @@ func TestViewInvariantsAcrossSizesPositionsAndOverlays(t *testing.T) {
 	if err := cw.Error(); err != nil {
 		t.Fatal(err)
 	}
-	g, err := parseCSV(buf.Bytes(), ',', false)
+	g, err := table.ParseCSV(buf.Bytes(), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +250,7 @@ func TestViewInvariantsAcrossSizesPositionsAndOverlays(t *testing.T) {
 }
 
 func TestWindowSizeMsgUpdatesViewport(t *testing.T) {
-	m := newLoadedModel(t, "a,b,c,d,e,f\n1,2,3,4,5,6\n7,8,9,10,11,12\n", ',', false, 80, 24, defaultLimits())
+	m := newLoadedModel(t, "a,b,c,d,e,f\n1,2,3,4,5,6\n7,8,9,10,11,12\n", ',', false, 80, 24, table.DefaultLimits())
 	m.moveTo(1, 5)
 	m.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
 	if m.termW != 20 || m.termH != 6 {

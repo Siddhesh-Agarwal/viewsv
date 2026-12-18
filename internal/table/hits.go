@@ -1,4 +1,4 @@
-package main
+package table
 
 import (
 	"encoding/binary"
@@ -11,9 +11,9 @@ const hitRecordSize = 16 // little-endian int64 row, col
 
 var errHitListClosed = errors.New("hit list closed")
 
-// hitList stores match positions in memory up to memLimit bytes of records,
+// HitList stores match positions in memory up to memLimit bytes of records,
 // then spills them to an unlinked temp file and binary-searches it with ReadAt.
-type hitList struct {
+type HitList struct {
 	mu       sync.Mutex
 	memLimit int
 	entries  []Pos
@@ -22,8 +22,8 @@ type hitList struct {
 	closed   bool
 }
 
-func newHitList(memLimit int) *hitList {
-	return &hitList{memLimit: memLimit}
+func NewHitList(memLimit int) *HitList {
+	return &HitList{memLimit: memLimit}
 }
 
 func encodeHit(dst []byte, pos Pos) {
@@ -38,7 +38,7 @@ func decodeHit(src []byte) Pos {
 	}
 }
 
-func (h *hitList) writeRecord(f *tempFile, idx int, pos Pos) error {
+func (h *HitList) writeRecord(f *tempFile, idx int, pos Pos) error {
 	var buf [hitRecordSize]byte
 	encodeHit(buf[:], pos)
 	if _, err := f.WriteAt(buf[:], int64(idx)*hitRecordSize); err != nil {
@@ -48,7 +48,7 @@ func (h *hitList) writeRecord(f *tempFile, idx int, pos Pos) error {
 }
 
 // posAt returns the hit at index i. Callers must hold h.mu.
-func (h *hitList) posAt(i int) (Pos, error) {
+func (h *HitList) posAt(i int) (Pos, error) {
 	if h.spill == nil {
 		return h.entries[i], nil
 	}
@@ -59,7 +59,7 @@ func (h *hitList) posAt(i int) (Pos, error) {
 	return decodeHit(buf[:]), nil
 }
 
-func (h *hitList) append(pos Pos) error {
+func (h *HitList) Append(pos Pos) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -91,13 +91,13 @@ func (h *hitList) append(pos Pos) error {
 	return nil
 }
 
-func (h *hitList) count() int {
+func (h *HitList) Count() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.countN
 }
 
-func (h *hitList) inMemory() bool {
+func (h *HitList) InMemory() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.spill == nil
@@ -109,7 +109,7 @@ func posLess(a, b Pos) bool {
 
 // lowerBound returns the first index whose position is >= target.
 // Callers must hold h.mu.
-func (h *hitList) lowerBound(target Pos) (int, error) {
+func (h *HitList) lowerBound(target Pos) (int, error) {
 	lo, hi := 0, h.countN
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -128,7 +128,7 @@ func (h *hitList) lowerBound(target Pos) (int, error) {
 
 // upperBound returns the first index whose position is > target.
 // Callers must hold h.mu.
-func (h *hitList) upperBound(target Pos) (int, error) {
+func (h *HitList) upperBound(target Pos) (int, error) {
 	lo, hi := 0, h.countN
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -147,7 +147,7 @@ func (h *hitList) upperBound(target Pos) (int, error) {
 
 // lowerBoundRow returns the first index whose row is >= row.
 // Callers must hold h.mu.
-func (h *hitList) lowerBoundRow(row int) (int, error) {
+func (h *HitList) lowerBoundRow(row int) (int, error) {
 	lo, hi := 0, h.countN
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -165,7 +165,7 @@ func (h *hitList) lowerBoundRow(row int) (int, error) {
 }
 
 // firstFrom returns the first hit at or after (row, col), wrapping to the first.
-func (h *hitList) firstFrom(row, col int) (Pos, bool, error) {
+func (h *HitList) FirstFrom(row, col int) (Pos, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -189,7 +189,7 @@ func (h *hitList) firstFrom(row, col int) (Pos, bool, error) {
 }
 
 // nextFrom returns the first hit strictly after (row, col), wrapping to the first.
-func (h *hitList) nextFrom(row, col int) (Pos, bool, error) {
+func (h *HitList) NextFrom(row, col int) (Pos, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -213,7 +213,7 @@ func (h *hitList) nextFrom(row, col int) (Pos, bool, error) {
 }
 
 // prevFrom returns the last hit strictly before (row, col), wrapping to the last.
-func (h *hitList) prevFrom(row, col int) (Pos, bool, error) {
+func (h *HitList) PrevFrom(row, col int) (Pos, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -238,7 +238,7 @@ func (h *hitList) prevFrom(row, col int) (Pos, bool, error) {
 }
 
 // flagsForRows returns all hits with startRow <= Row < endRow.
-func (h *hitList) flagsForRows(startRow, endRow int) (map[Pos]struct{}, error) {
+func (h *HitList) FlagsForRows(startRow, endRow int) (map[Pos]struct{}, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -268,7 +268,7 @@ func (h *hitList) flagsForRows(startRow, endRow int) (map[Pos]struct{}, error) {
 	return out, nil
 }
 
-func (h *hitList) close() error {
+func (h *HitList) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {

@@ -1,25 +1,25 @@
-package main
+package table
 
 import "sort"
 
-type cachedBlock struct {
-	dataBlock
+type CachedBlock struct {
+	DataBlock
 	bytes    int
 	used     int64
-	flagsSeq int
-	flags    map[Pos]struct{}
+	FlagsSeq int
+	Flags    map[Pos]struct{}
 }
 
-type blockCache struct {
-	blocks    map[int]*cachedBlock // keyed by block StartRow
+type BlockCache struct {
+	blocks    map[int]*CachedBlock // keyed by block StartRow
 	usedBytes int
 	budget    int
 	clock     int64
 }
 
-// blockDataBytes estimates memory used by a data block: per cell len(cell)+16,
+// BlockDataBytes estimates memory used by a data block: per cell len(cell)+16,
 // plus 24 per row for slice/overhead.
-func blockDataBytes(b dataBlock) int {
+func BlockDataBytes(b DataBlock) int {
 	total := 0
 	for _, row := range b.Rows {
 		total += 24
@@ -30,21 +30,21 @@ func blockDataBytes(b dataBlock) int {
 	return total
 }
 
-func newBlockCache(budget int) *blockCache {
-	return &blockCache{
-		blocks: make(map[int]*cachedBlock),
+func NewBlockCache(budget int) *BlockCache {
+	return &BlockCache{
+		blocks: make(map[int]*CachedBlock),
 		budget: budget,
 	}
 }
 
-func (c *blockCache) add(b dataBlock) *cachedBlock {
-	return c.addProtected(b, 0, 0)
+func (c *BlockCache) Add(b DataBlock) *CachedBlock {
+	return c.AddProtected(b, 0, 0)
 }
 
 // addProtected adds b and evicts least-recently-used blocks outside the
 // protected row range. Protected blocks may exceed the budget together; this
 // prevents a visible viewport from continually evicting and reloading itself.
-func (c *blockCache) addProtected(b dataBlock, protectStart, protectEnd int) *cachedBlock {
+func (c *BlockCache) AddProtected(b DataBlock, protectStart, protectEnd int) *CachedBlock {
 	start := b.Ref.StartRow
 	if old, ok := c.blocks[start]; ok {
 		c.usedBytes -= old.bytes
@@ -52,16 +52,16 @@ func (c *blockCache) addProtected(b dataBlock, protectStart, protectEnd int) *ca
 	}
 
 	c.clock++
-	cb := &cachedBlock{
-		dataBlock: b,
-		bytes:     blockDataBytes(b),
+	cb := &CachedBlock{
+		DataBlock: b,
+		bytes:     BlockDataBytes(b),
 		used:      c.clock,
 	}
 	c.blocks[start] = cb
 	c.usedBytes += cb.bytes
 
 	for c.usedBytes > c.budget && len(c.blocks) > 1 {
-		var victim *cachedBlock
+		var victim *CachedBlock
 		for _, candidate := range c.blocks {
 			candidateStart := candidate.Ref.StartRow
 			candidateEnd := candidateStart + candidate.Ref.Rows
@@ -81,8 +81,8 @@ func (c *blockCache) addProtected(b dataBlock, protectStart, protectEnd int) *ca
 	return cb
 }
 
-func (c *blockCache) lookup(row int) *cachedBlock {
-	var found *cachedBlock
+func (c *BlockCache) Lookup(row int) *CachedBlock {
+	var found *CachedBlock
 	for start, cb := range c.blocks {
 		if start <= row && row < start+cb.Ref.Rows {
 			if found == nil || start > found.Ref.StartRow {
@@ -97,30 +97,30 @@ func (c *blockCache) lookup(row int) *cachedBlock {
 	return found
 }
 
-func (c *blockCache) setFlags(startRow, seq int, flags map[Pos]struct{}) {
+func (c *BlockCache) SetFlags(startRow, seq int, flags map[Pos]struct{}) {
 	if cb, ok := c.blocks[startRow]; ok {
-		cb.flagsSeq = seq
-		cb.flags = flags
+		cb.FlagsSeq = seq
+		cb.Flags = flags
 	}
 }
 
-func (c *blockCache) clearFlags() {
+func (c *BlockCache) ClearFlags() {
 	for _, cb := range c.blocks {
-		cb.flagsSeq = 0
-		cb.flags = nil
+		cb.FlagsSeq = 0
+		cb.Flags = nil
 	}
 }
 
-func (c *blockCache) clear() {
-	c.blocks = make(map[int]*cachedBlock)
+func (c *BlockCache) Clear() {
+	c.blocks = make(map[int]*CachedBlock)
 	c.usedBytes = 0
 	c.clock = 0
 }
 
 // visibleBlocks returns cached blocks intersecting [startRow, endRow), sorted
 // by StartRow.
-func (c *blockCache) visibleBlocks(startRow, endRow int) []*cachedBlock {
-	var out []*cachedBlock
+func (c *BlockCache) VisibleBlocks(startRow, endRow int) []*CachedBlock {
+	var out []*CachedBlock
 	for start, cb := range c.blocks {
 		if start < endRow && start+cb.Ref.Rows > startRow {
 			out = append(out, cb)
@@ -133,8 +133,8 @@ func (c *blockCache) visibleBlocks(startRow, endRow int) []*cachedBlock {
 }
 
 // allBlocks returns every cached block, sorted by StartRow.
-func (c *blockCache) allBlocks() []*cachedBlock {
-	out := make([]*cachedBlock, 0, len(c.blocks))
+func (c *BlockCache) AllBlocks() []*CachedBlock {
+	out := make([]*CachedBlock, 0, len(c.blocks))
 	for _, cb := range c.blocks {
 		out = append(out, cb)
 	}

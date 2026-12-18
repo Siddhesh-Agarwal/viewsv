@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"fmt"
@@ -6,12 +6,14 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
 )
 
 func makeNavModel(t *testing.T, rows, cols, w, h int) *Model {
 	t.Helper()
 	if cols == 0 {
-		return newLoadedModel(t, "", ',', false, w, h, defaultLimits())
+		return newLoadedModel(t, "", ',', false, w, h, table.DefaultLimits())
 	}
 	var b strings.Builder
 	for c := 0; c < cols; c++ {
@@ -30,7 +32,7 @@ func makeNavModel(t *testing.T, rows, cols, w, h int) *Model {
 		}
 		b.WriteByte('\n')
 	}
-	return newLoadedModel(t, b.String(), ',', false, w, h, defaultLimits())
+	return newLoadedModel(t, b.String(), ',', false, w, h, table.DefaultLimits())
 }
 
 func keyMsg(s string) tea.KeyMsg {

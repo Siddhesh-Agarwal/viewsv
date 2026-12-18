@@ -1,4 +1,4 @@
-package main
+package table
 
 import (
 	"bufio"
@@ -8,40 +8,44 @@ import (
 	"fmt"
 	"io"
 	"sync"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/text"
 )
 
-type limits struct {
-	initialScanRows    int // 128; keep >= blockMaxRows so the first non-EOF scan publishes a block
-	scanBatchRows      int // 512
-	blockMaxRows       int // 128
-	blockMaxBytes      int // 1 << 20
-	cacheBytes         int // 16 << 20
-	checkpointMemBytes int // 1 << 20
-	hitMemBytes        int // 1 << 20
+const maxColWidth = 40
+
+type Limits struct {
+	InitialScanRows    int // 128; keep >= BlockMaxRows so the first non-EOF scan publishes a block
+	ScanBatchRows      int // 512
+	BlockMaxRows       int // 128
+	BlockMaxBytes      int // 1 << 20
+	CacheBytes         int // 16 << 20
+	CheckpointMemBytes int // 1 << 20
+	HitMemBytes        int // 1 << 20
 }
 
-func defaultLimits() limits {
-	return limits{
-		initialScanRows:    128,
-		scanBatchRows:      512,
-		blockMaxRows:       128,
-		blockMaxBytes:      1 << 20,
-		cacheBytes:         16 << 20,
-		checkpointMemBytes: 1 << 20,
-		hitMemBytes:        1 << 20,
+func DefaultLimits() Limits {
+	return Limits{
+		InitialScanRows:    128,
+		ScanBatchRows:      512,
+		BlockMaxRows:       128,
+		BlockMaxBytes:      1 << 20,
+		CacheBytes:         16 << 20,
+		CheckpointMemBytes: 1 << 20,
+		HitMemBytes:        1 << 20,
 	}
 }
 
-type tableOptions struct {
-	file      string // path; empty means stdin
-	filename  string // display name for errors
-	delimiter rune   // explicit override or 0
-	noHeader  bool
-	limits    limits
-	stdin     io.Reader // nil means os.Stdin
+type Options struct {
+	File      string // path; empty means stdin
+	Filename  string // display name for errors
+	Delimiter rune   // explicit override or 0
+	NoHeader  bool
+	Limits    Limits
+	Stdin     io.Reader // nil means os.Stdin
 }
 
-type tableSnapshot struct {
+type Snapshot struct {
 	Header       []string // display header padded/generated for Cols
 	Cols         int
 	Widths       []int
@@ -51,21 +55,21 @@ type tableSnapshot struct {
 	TotalBytes   int64 // -1 when unknown (stdin)
 }
 
-type dataBlock struct {
-	Ref  blockRef
+type DataBlock struct {
+	Ref  BlockRef
 	Rows [][]string // raw records; missing fields read as empty
 }
 
-type scanResult struct {
-	Blocks   []dataBlock // blocks completed during this scan call
-	Snapshot tableSnapshot
+type ScanResult struct {
+	Blocks   []DataBlock // blocks completed during this scan call
+	Snapshot Snapshot
 	Done     bool
 	Err      error
 }
 
-var errTableStoreClosed = errors.New("table store closed")
+var ErrTableStoreClosed = errors.New("table store closed")
 
-type tableStore struct {
+type Store struct {
 	mu     sync.Mutex // guards closed, stickyErr, errSnapshot
 	scanMu sync.Mutex // serializes scan state
 
@@ -77,7 +81,7 @@ type tableStore struct {
 	displayName string
 	isStdin     bool
 	noHeader    bool
-	lim         limits
+	lim         Limits
 	header      []string
 	ix          *checkpointIndex
 
@@ -98,26 +102,26 @@ type tableStore struct {
 	done        bool
 	closed      bool
 	stickyErr   error
-	errSnapshot tableSnapshot
+	errSnapshot Snapshot
 }
 
-func openTable(opts tableOptions) (*tableStore, error) {
-	displayName := opts.filename
+func Open(opts Options) (*Store, error) {
+	displayName := opts.Filename
 	if displayName == "" {
-		if opts.file != "" {
-			displayName = opts.file
+		if opts.File != "" {
+			displayName = opts.File
 		} else {
 			displayName = "<stdin>"
 		}
 	}
-	isStdin := opts.file == ""
+	isStdin := opts.File == ""
 
 	var in *input
 	var err error
 	if isStdin {
-		in, err = newStdinInput(opts.stdin)
+		in, err = newStdinInput(opts.Stdin)
 	} else {
-		in, err = openFileInput(opts.file)
+		in, err = openFileInput(opts.File)
 	}
 	if err != nil {
 		return nil, err
@@ -148,9 +152,9 @@ func openTable(opts tableOptions) (*tableStore, error) {
 	}
 
 	var delim rune
-	if opts.delimiter != 0 {
-		delim = opts.delimiter
-	} else if d, ok := delimiterFromFilename(opts.file); ok {
+	if opts.Delimiter != 0 {
+		delim = opts.Delimiter
+	} else if d, ok := delimiterFromFilename(opts.File); ok {
 		delim = d
 	} else {
 		// Peek one byte past the sniffing limit so sniffDelimiter can trim the
@@ -169,7 +173,7 @@ func openTable(opts tableOptions) (*tableStore, error) {
 	cr.LazyQuotes = true
 
 	var header []string
-	if !opts.noHeader {
+	if !opts.NoHeader {
 		rec, err := cr.Read()
 		if err == io.EOF {
 			header = []string{}
@@ -186,7 +190,7 @@ func openTable(opts tableOptions) (*tableStore, error) {
 		totalBytes = size
 	}
 
-	s := &tableStore{
+	s := &Store{
 		in:            in,
 		cr:            cr,
 		delim:         delim,
@@ -194,15 +198,15 @@ func openTable(opts tableOptions) (*tableStore, error) {
 		totalBytes:    totalBytes,
 		displayName:   displayName,
 		isStdin:       isStdin,
-		noHeader:      opts.noHeader,
-		lim:           opts.limits,
+		noHeader:      opts.NoHeader,
+		lim:           opts.Limits,
 		header:        header,
-		ix:            newCheckpointIndex(opts.limits.checkpointMemBytes),
+		ix:            newCheckpointIndex(opts.Limits.CheckpointMemBytes),
 		widths:        make([]int, 0),
 		curBlockStart: baseOffset,
 	}
 	s.nextOffset = baseOffset
-	if !opts.noHeader {
+	if !opts.NoHeader {
 		s.nextOffset = baseOffset + cr.InputOffset()
 		s.curBlockStart = s.nextOffset
 		s.cols = len(header)
@@ -215,7 +219,7 @@ func openTable(opts tableOptions) (*tableStore, error) {
 }
 
 func cappedCellWidth(cell string) int {
-	w := displayWidth(sanitize(cell))
+	w := text.DisplayWidth(text.Sanitize(cell))
 	if w > maxColWidth {
 		w = maxColWidth
 	}
@@ -249,7 +253,7 @@ func storeDisplayHeader(header []string, cols int, noHeader bool) []string {
 	return out
 }
 
-func (s *tableStore) updateMetadata(rec []string) {
+func (s *Store) updateMetadata(rec []string) {
 	if len(rec) > s.cols {
 		for c := s.cols; c < len(rec); c++ {
 			hw := ""
@@ -269,16 +273,16 @@ func (s *tableStore) updateMetadata(rec []string) {
 	}
 }
 
-func (s *tableStore) setProvisionalLocked(rows [][]string) {
+func (s *Store) setProvisionalLocked(rows [][]string) {
 	cols := s.cols
 	header := storeDisplayHeader(s.header, cols, s.noHeader)
 	s.provisionalCols = cols
 	s.provisionalHeader = header
-	s.provisionalWidths = widthsFor(header, rows, cols, maxColWidth)
+	s.provisionalWidths = text.WidthsFor(header, rows, cols, maxColWidth)
 	s.provisionalReady = true
 }
 
-func (s *tableStore) indexBytesLocked() int64 {
+func (s *Store) indexBytesLocked() int64 {
 	off := s.baseOffset + s.cr.InputOffset()
 	if size, ok := s.in.Size(); ok && off > size {
 		off = size
@@ -289,8 +293,8 @@ func (s *tableStore) indexBytesLocked() int64 {
 	return off
 }
 
-func (s *tableStore) snapshotFinalLocked() tableSnapshot {
-	snap := tableSnapshot{
+func (s *Store) snapshotFinalLocked() Snapshot {
+	snap := Snapshot{
 		Header:       storeDisplayHeader(s.header, s.cols, s.noHeader),
 		Cols:         s.cols,
 		Widths:       copyInts(s.widths),
@@ -302,8 +306,8 @@ func (s *tableStore) snapshotFinalLocked() tableSnapshot {
 	return snap
 }
 
-func (s *tableStore) snapshotProvisionalLocked() tableSnapshot {
-	return tableSnapshot{
+func (s *Store) snapshotProvisionalLocked() Snapshot {
+	return Snapshot{
 		Header:       copyStrings(s.provisionalHeader),
 		Cols:         s.provisionalCols,
 		Widths:       copyInts(s.provisionalWidths),
@@ -314,7 +318,7 @@ func (s *tableStore) snapshotProvisionalLocked() tableSnapshot {
 	}
 }
 
-func (s *tableStore) wrapScanError(err error) error {
+func (s *Store) wrapScanError(err error) error {
 	var pe *csv.ParseError
 	if errors.As(err, &pe) {
 		return fmt.Errorf("%s: parse CSV: %w", s.displayName, err)
@@ -325,9 +329,9 @@ func (s *tableStore) wrapScanError(err error) error {
 	return fmt.Errorf("%s: %w", s.displayName, err)
 }
 
-func (s *tableStore) scan(maxRows int) scanResult {
+func (s *Store) Scan(maxRows int) ScanResult {
 	if maxRows <= 0 {
-		return scanResult{Err: fmt.Errorf("scan: max rows must be positive, got %d", maxRows)}
+		return ScanResult{Err: fmt.Errorf("scan: max rows must be positive, got %d", maxRows)}
 	}
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
@@ -335,7 +339,7 @@ func (s *tableStore) scan(maxRows int) scanResult {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return scanResult{Err: errTableStoreClosed}
+		return ScanResult{Err: ErrTableStoreClosed}
 	}
 	if s.stickyErr != nil {
 		err := s.stickyErr
@@ -343,16 +347,16 @@ func (s *tableStore) scan(maxRows int) scanResult {
 		snap.Header = copyStrings(snap.Header)
 		snap.Widths = copyInts(snap.Widths)
 		s.mu.Unlock()
-		return scanResult{Snapshot: snap, Err: err}
+		return ScanResult{Snapshot: snap, Err: err}
 	}
 	if s.done {
 		snap := s.snapshotFinalLocked()
 		s.mu.Unlock()
-		return scanResult{Snapshot: snap, Done: true}
+		return ScanResult{Snapshot: snap, Done: true}
 	}
 	s.mu.Unlock()
 
-	var blocks []dataBlock
+	var blocks []DataBlock
 	var callRows [][]string
 	var readErr error
 	reachedEOF := false
@@ -362,11 +366,11 @@ func (s *tableStore) scan(maxRows int) scanResult {
 		if len(s.curRows) == 0 {
 			return nil
 		}
-		ref := blockRef{StartRow: s.publishedRows, Rows: len(s.curRows), Offset: s.curBlockStart}
-		if err := s.ix.append(ref); err != nil {
+		ref := BlockRef{StartRow: s.publishedRows, Rows: len(s.curRows), Offset: s.curBlockStart}
+		if err := s.ix.Append(ref); err != nil {
 			return err
 		}
-		blocks = append(blocks, dataBlock{Ref: ref, Rows: s.curRows})
+		blocks = append(blocks, DataBlock{Ref: ref, Rows: s.curRows})
 		s.publishedRows += ref.Rows
 		s.curRows = nil
 		s.curBytes = 0
@@ -391,7 +395,7 @@ func (s *tableStore) scan(maxRows int) scanResult {
 		}
 		s.nextOffset = end
 
-		if len(s.curRows) > 0 && (len(s.curRows) >= s.lim.blockMaxRows || s.curBytes+delta > s.lim.blockMaxBytes) {
+		if len(s.curRows) > 0 && (len(s.curRows) >= s.lim.BlockMaxRows || s.curBytes+delta > s.lim.BlockMaxBytes) {
 			if err := closeBlock(); err != nil {
 				readErr = err
 				break
@@ -408,7 +412,7 @@ func (s *tableStore) scan(maxRows int) scanResult {
 		if !s.provisionalReady {
 			callRows = append(callRows, rec)
 		}
-		if len(s.curRows) >= s.lim.blockMaxRows {
+		if len(s.curRows) >= s.lim.BlockMaxRows {
 			if err := closeBlock(); err != nil {
 				readErr = err
 				break
@@ -430,7 +434,7 @@ func (s *tableStore) scan(maxRows int) scanResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return scanResult{Blocks: blocks, Err: errTableStoreClosed}
+		return ScanResult{Blocks: blocks, Err: ErrTableStoreClosed}
 	}
 
 	if readErr != nil {
@@ -441,34 +445,34 @@ func (s *tableStore) scan(maxRows int) scanResult {
 		snap.Indexing = false
 		s.stickyErr = readErr
 		s.errSnapshot = snap
-		return scanResult{Blocks: blocks, Snapshot: snap, Err: readErr}
+		return ScanResult{Blocks: blocks, Snapshot: snap, Err: readErr}
 	}
 
 	if reachedEOF {
 		s.done = true
-		return scanResult{Blocks: blocks, Snapshot: s.snapshotFinalLocked(), Done: true}
+		return ScanResult{Blocks: blocks, Snapshot: s.snapshotFinalLocked(), Done: true}
 	}
 
 	if !s.provisionalReady {
 		s.setProvisionalLocked(callRows)
 	}
-	return scanResult{Blocks: blocks, Snapshot: s.snapshotProvisionalLocked(), Done: false}
+	return ScanResult{Blocks: blocks, Snapshot: s.snapshotProvisionalLocked(), Done: false}
 }
 
-func (s *tableStore) loadBlock(row int) (dataBlock, error) {
+func (s *Store) LoadBlock(row int) (DataBlock, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return dataBlock{}, errTableStoreClosed
+		return DataBlock{}, ErrTableStoreClosed
 	}
 	s.mu.Unlock()
 
-	ref, ok, err := s.ix.lookup(row)
+	ref, ok, err := s.ix.Lookup(row)
 	if err != nil {
-		return dataBlock{}, err
+		return DataBlock{}, err
 	}
 	if !ok {
-		return dataBlock{}, fmt.Errorf("row %d: no block", row)
+		return DataBlock{}, fmt.Errorf("row %d: no block", row)
 	}
 
 	const maxSectionBytes = int64(1) << 62
@@ -489,21 +493,21 @@ func (s *tableStore) loadBlock(row int) (dataBlock, error) {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
-			return dataBlock{}, fmt.Errorf("load block at row %d: %w", ref.StartRow, err)
+			return DataBlock{}, fmt.Errorf("load block at row %d: %w", ref.StartRow, err)
 		}
 		rows = append(rows, rec)
 	}
-	return dataBlock{Ref: ref, Rows: rows}, nil
+	return DataBlock{Ref: ref, Rows: rows}, nil
 }
 
-func (s *tableStore) close() error {
+func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
 	}
 	s.closed = true
-	ixErr := s.ix.close()
+	ixErr := s.ix.Close()
 	inErr := s.in.Close()
 	if inErr != nil {
 		return inErr
