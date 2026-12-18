@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"fmt"
@@ -6,12 +6,14 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
+	"github.com/siddhesh-agarwal/viewsv/internal/text"
 )
 
 const (
-	maxColWidth = 40
-	minTermW    = 20
-	minTermH    = 5
+	minTermW = 20
+	minTermH = 5
 )
 
 type colSpan struct {
@@ -19,15 +21,10 @@ type colSpan struct {
 	width int // content width in terminal cells, not including padding
 }
 
-// columnWidths measures every column, capped at maxWidth cells.
-func columnWidths(g *Grid, maxWidth int) []int {
-	return widthsFor(g.Header, g.Rows, g.Cols, maxWidth)
-}
-
 // padRight truncates s if needed and pads it with spaces to width cells.
 func padRight(s string, width int) string {
-	s = truncate(s, width)
-	if w := displayWidth(s); w < width {
+	s = text.Truncate(s, width)
+	if w := text.DisplayWidth(s); w < width {
 		return s + strings.Repeat(" ", width-w)
 	}
 	return s
@@ -54,7 +51,7 @@ func (m *Model) size() (int, int) {
 func (m *Model) View() string {
 	w, h := m.size()
 	if w < minTermW || h < minTermH {
-		return truncate("Terminal too small", w)
+		return text.Truncate("Terminal too small", w)
 	}
 	if !m.loaded {
 		return m.loadingView(w, h)
@@ -72,12 +69,12 @@ func (m *Model) View() string {
 }
 
 func (m *Model) loadingView(w, h int) string {
-	text := truncate("Loading "+m.filename+"…", max(1, w-2))
-	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleDim.Render(text))
+	label := text.Truncate("Loading "+m.filename+"…", max(1, w-2))
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, styleDim.Render(label))
 }
 
 func (m *Model) errorView(w, h int) string {
-	msg := sanitize(m.loadErr.Error())
+	msg := text.Sanitize(m.loadErr.Error())
 	textW := w - 4
 	if textW > 76 {
 		textW = 76
@@ -85,14 +82,14 @@ func (m *Model) errorView(w, h int) string {
 	if textW < 1 {
 		textW = 1
 	}
-	lines := wrapWords(msg, textW)
+	lines := text.WrapWords(msg, textW)
 	maxLines := h - 4
 	if maxLines < 1 {
 		maxLines = 1
 	}
 	if len(lines) > maxLines {
 		lines = lines[:maxLines]
-		lines[len(lines)-1] = truncate(lines[len(lines)-1]+"…", textW)
+		lines[len(lines)-1] = text.Truncate(lines[len(lines)-1]+"…", textW)
 	}
 	var b strings.Builder
 	b.WriteString(styleError.Render("Error"))
@@ -161,8 +158,8 @@ func (m *Model) headerLine(gutterW int, spans []colSpan) string {
 		if sp.col >= 0 && sp.col < len(m.meta.Header) {
 			label = m.meta.Header[sp.col]
 		}
-		text := padRight(sanitize(label), sp.width)
-		b.WriteString(styleHeader.Render(" " + text + " "))
+		label = padRight(text.Sanitize(label), sp.width)
+		b.WriteString(styleHeader.Render(" " + label + " "))
 	}
 	return b.String()
 }
@@ -196,9 +193,9 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 		return b.String()
 	}
 	b.WriteString(styleSep.Render("│"))
-	var cb *cachedBlock
+	var cb *table.CachedBlock
 	if m.cache != nil {
-		cb = m.cache.lookup(r)
+		cb = m.cache.Lookup(r)
 	}
 	var record []string
 	loaded := false
@@ -227,10 +224,10 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 		if sp.col >= 0 && sp.col < len(record) {
 			value = record[sp.col]
 		}
-		text := padRight(sanitize(value), sp.width)
-		cell := " " + text + " "
-		_, isMatch := cb.flags[Pos{Row: r, Col: sp.col}]
-		isMatch = isMatch && cb.flagsSeq == m.searchSeq
+		cellText := padRight(text.Sanitize(value), sp.width)
+		cell := " " + cellText + " "
+		_, isMatch := cb.Flags[table.Pos{Row: r, Col: sp.col}]
+		isMatch = isMatch && cb.FlagsSeq == m.searchSeq
 		switch {
 		case isCurrent && isMatch:
 			b.WriteString(styleCurrentMatch.Render(cell))
@@ -245,7 +242,7 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 	return b.String()
 }
 
-func (m *Model) indexingProgress(snap tableSnapshot) string {
+func (m *Model) indexingProgress(snap table.Snapshot) string {
 	if !snap.Indexing {
 		return ""
 	}
@@ -292,15 +289,15 @@ func (m *Model) statusText() string {
 	if m.query != "" {
 		switch {
 		case m.searchErr != "":
-			parts = append(parts, fmt.Sprintf("/%s  search failed: %s", sanitize(m.query), sanitize(m.searchErr)))
+			parts = append(parts, fmt.Sprintf("/%s  search failed: %s", text.Sanitize(m.query), text.Sanitize(m.searchErr)))
 		case m.searchRunning:
-			parts = append(parts, "/"+sanitize(m.query)+"  searching…")
+			parts = append(parts, "/"+text.Sanitize(m.query)+"  searching…")
 		default:
 			n := 0
 			if m.hits != nil {
 				n = m.hitCount
 			}
-			parts = append(parts, fmt.Sprintf("/%s  %s", sanitize(m.query), matchCountText(n)))
+			parts = append(parts, fmt.Sprintf("/%s  %s", text.Sanitize(m.query), matchCountText(n)))
 		}
 	}
 	return " " + strings.Join(parts, "  ·  ") + " "
@@ -314,8 +311,8 @@ func matchCountText(n int) string {
 }
 
 func (m *Model) statusLine(w int) string {
-	text := padRight(truncate(m.statusText(), w), w)
-	return styleStatus.Render(text)
+	line := padRight(text.Truncate(m.statusText(), w), w)
+	return styleStatus.Render(line)
 }
 
 // bottomLine renders the status bar, or the search input while typing.

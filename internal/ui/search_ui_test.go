@@ -1,195 +1,29 @@
-package main
+package ui
 
 import (
 	"bytes"
 	"encoding/csv"
-	"reflect"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
 )
 
-func TestIsCaseSensitiveQuery(t *testing.T) {
-	tests := []struct {
-		query string
-		want  bool
-	}{
-		{"", false},
-		{"foo", false},
-		{"123 _-", false},
-		{"Foo", true},
-		{"FOO", true},
-		{"fooBar", true},
-		{"Ä", true},
-		{"ä", false},
-		{"café", false},
-		{"Café", true},
-		{"日本語", false},
-	}
-	for _, tt := range tests {
-		if got := isCaseSensitiveQuery(tt.query); got != tt.want {
-			t.Errorf("isCaseSensitiveQuery(%q) = %v, want %v", tt.query, got, tt.want)
-		}
-	}
-}
-
-func TestSearchGrid(t *testing.T) {
-	standard := "Name,Note\nAlice,hello\nBob,HELLO world\nCarol,Hello\nDave,help\n"
-	unicodeCSV := "word,other\ncafé,Äpfel\nCAFÉ,äpfel\n"
-	tests := []struct {
-		name  string
-		csv   string
-		query string
-		want  []Pos
-	}{
-		{
-			name:  "lowercase query is case insensitive",
-			csv:   standard,
-			query: "hello",
-			want:  []Pos{{0, 1}, {1, 1}, {2, 1}},
-		},
-		{
-			name:  "query with uppercase is case sensitive",
-			csv:   standard,
-			query: "Hello",
-			want:  []Pos{{2, 1}},
-		},
-		{
-			name:  "all caps query is case sensitive",
-			csv:   standard,
-			query: "HELLO",
-			want:  []Pos{{1, 1}},
-		},
-		{
-			name:  "matches substring in first column",
-			csv:   standard,
-			query: "ali",
-			want:  []Pos{{0, 0}},
-		},
-		{
-			name:  "case sensitive first column",
-			csv:   standard,
-			query: "Ali",
-			want:  []Pos{{0, 0}},
-		},
-		{
-			name:  "no matches",
-			csv:   standard,
-			query: "zzz",
-			want:  nil,
-		},
-		{
-			name:  "empty query",
-			csv:   standard,
-			query: "",
-			want:  nil,
-		},
-		{
-			name:  "header is not searched",
-			csv:   standard,
-			query: "Name",
-			want:  nil,
-		},
-		{
-			name:  "unicode case insensitive",
-			csv:   unicodeCSV,
-			query: "café",
-			want:  []Pos{{0, 0}, {1, 0}},
-		},
-		{
-			name:  "unicode uppercase query is sensitive",
-			csv:   unicodeCSV,
-			query: "Äpfel",
-			want:  []Pos{{0, 1}},
-		},
-		{
-			name:  "unicode lowercase query matches both cases",
-			csv:   unicodeCSV,
-			query: "äpfel",
-			want:  []Pos{{0, 1}, {1, 1}},
-		},
-		{
-			name:  "embedded newline is searchable",
-			csv:   "a,b\n\"line1\nline2\",x\n",
-			query: "line2",
-			want:  []Pos{{0, 0}},
-		},
-		{
-			name:  "empty grid",
-			csv:   "",
-			query: "x",
-			want:  nil,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			g, err := parseCSV([]byte(tt.csv), ',', false)
-			if err != nil {
-				t.Fatalf("parseCSV: %v", err)
-			}
-			got := searchGrid(g, tt.query)
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("searchGrid(%q) = %#v, want %#v", tt.query, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestMatchNavigation(t *testing.T) {
-	hits := []Pos{{0, 1}, {0, 3}, {2, 0}}
-	tests := []struct {
-		name     string
-		fn       func([]Pos, int, int) (Pos, bool)
-		row, col int
-		want     Pos
-		wantOK   bool
-	}{
-		{"next from before first", nextMatch, 0, 0, Pos{0, 1}, true},
-		{"next from a match", nextMatch, 0, 1, Pos{0, 3}, true},
-		{"next from between", nextMatch, 0, 2, Pos{0, 3}, true},
-		{"next between rows", nextMatch, 0, 3, Pos{2, 0}, true},
-		{"next wraps at end", nextMatch, 2, 0, Pos{0, 1}, true},
-		{"next wraps from after last", nextMatch, 9, 0, Pos{0, 1}, true},
-		{"prev from before first wraps", prevMatch, 0, 0, Pos{2, 0}, true},
-		{"prev from match wraps back", prevMatch, 0, 1, Pos{2, 0}, true},
-		{"prev from last", prevMatch, 0, 3, Pos{0, 1}, true},
-		{"prev from last match", prevMatch, 2, 0, Pos{0, 3}, true},
-		{"prev wraps from after last", prevMatch, 9, 0, Pos{2, 0}, true},
-		{"first from start", firstMatchFrom, 0, 0, Pos{0, 1}, true},
-		{"first includes current cell", firstMatchFrom, 0, 1, Pos{0, 1}, true},
-		{"first after current", firstMatchFrom, 0, 2, Pos{0, 3}, true},
-		{"first wraps after last", firstMatchFrom, 3, 0, Pos{0, 1}, true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := tt.fn(hits, tt.row, tt.col)
-			if got != tt.want || ok != tt.wantOK {
-				t.Errorf("(%d,%d) = (%v,%v), want (%v,%v)", tt.row, tt.col, got, ok, tt.want, tt.wantOK)
-			}
-		})
-	}
-
-	for _, fn := range []func([]Pos, int, int) (Pos, bool){nextMatch, prevMatch, firstMatchFrom} {
-		if _, ok := fn(nil, 0, 0); ok {
-			t.Errorf("empty hits should not yield a match")
-		}
-	}
-}
-
-func newLoadedModel(t *testing.T, csv string, delim rune, noHeader bool, w, h int, lim limits) *Model {
+func newLoadedModel(t *testing.T, csv string, delim rune, noHeader bool, w, h int, lim table.Limits) *Model {
 	t.Helper()
-	st, err := openTable(tableOptions{
-		filename: "t.csv", delimiter: delim, noHeader: noHeader, limits: lim,
-		stdin: strings.NewReader(csv),
+	st, err := table.Open(table.Options{
+		Filename: "t.csv", Delimiter: delim, NoHeader: noHeader, Limits: lim,
+		Stdin: strings.NewReader(csv),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var blocks []dataBlock
-	var final tableSnapshot
+	var blocks []table.DataBlock
+	var final table.Snapshot
 	for {
-		res := st.scan(lim.scanBatchRows)
+		res := st.Scan(lim.ScanBatchRows)
 		if res.Err != nil {
 			t.Fatal(res.Err)
 		}
@@ -202,15 +36,15 @@ func newLoadedModel(t *testing.T, csv string, delim rune, noHeader bool, w, h in
 	m := newModelWithLimits("", "t.csv", delim, noHeader, lim)
 	m.store, m.loaded, m.meta = st, true, final
 	for _, b := range blocks {
-		m.cache.add(b)
+		m.cache.Add(b)
 	}
 	m.termW, m.termH = w, h
 	m.syncViewport()
-	t.Cleanup(m.close)
+	t.Cleanup(m.Close)
 	return m
 }
 
-func makeSearchModel(t *testing.T, g *Grid, w, h int) *Model {
+func makeSearchModel(t *testing.T, g *table.Grid, w, h int) *Model {
 	t.Helper()
 	var buf bytes.Buffer
 	cw := csv.NewWriter(&buf)
@@ -232,7 +66,7 @@ func makeSearchModel(t *testing.T, g *Grid, w, h int) *Model {
 	if err := cw.Error(); err != nil {
 		t.Fatal(err)
 	}
-	return newLoadedModel(t, buf.String(), ',', !g.HasHeader, w, h, defaultLimits())
+	return newLoadedModel(t, buf.String(), ',', !g.HasHeader, w, h, table.DefaultLimits())
 }
 
 func runSearch(t *testing.T, m *Model, query string) tea.Cmd {
@@ -253,7 +87,7 @@ func runSearch(t *testing.T, m *Model, query string) tea.Cmd {
 }
 
 func TestSearchInteraction(t *testing.T) {
-	g, err := parseCSV([]byte("id,name\n1,alpha beta\n2,gamma\n3,beta alpha\n4,BETA\n"), ',', false)
+	g, err := table.ParseCSV([]byte("id,name\n1,alpha beta\n2,gamma\n3,beta alpha\n4,BETA\n"), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,11 +123,11 @@ func TestSearchInteraction(t *testing.T) {
 	if m.searchRunning {
 		t.Error("search still marked running after result")
 	}
-	wantHits := []Pos{{0, 1}, {2, 1}, {3, 1}}
-	if m.hits == nil || m.hits.count() != len(wantHits) {
+	wantHits := []table.Pos{{Row: 0, Col: 1}, {Row: 2, Col: 1}, {Row: 3, Col: 1}}
+	if m.hits == nil || m.hits.Count() != len(wantHits) {
 		t.Fatalf("hits = %v, want count %d", m.hits, len(wantHits))
 	}
-	flags, err := m.hits.flagsForRows(0, m.meta.Rows+1)
+	flags, err := m.hits.FlagsForRows(0, m.meta.Rows+1)
 	if err != nil {
 		t.Fatalf("flagsForRows: %v", err)
 	}
@@ -340,7 +174,7 @@ func TestSearchInteraction(t *testing.T) {
 	m.handleKey(keyMsg("/"))
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("zzz")})
 	m.handleKey(keyMsg("esc"))
-	if m.searching || m.query != "beta" || m.hits == nil || m.hits.count() != len(wantHits) {
+	if m.searching || m.query != "beta" || m.hits == nil || m.hits.Count() != len(wantHits) {
 		t.Errorf("esc during typing disturbed active search: searching=%v query=%q hits=%v", m.searching, m.query, m.hits)
 	}
 
@@ -357,11 +191,11 @@ func TestSearchInteraction(t *testing.T) {
 	if cleanup == nil {
 		t.Fatal("clearing an active search returned no cleanup command")
 	}
-	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err != nil {
+	if _, err := oldHits.FlagsForRows(0, m.meta.Rows+1); err != nil {
 		t.Fatalf("old hits closed synchronously on UI goroutine: %v", err)
 	}
 	cleanup()
-	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err == nil {
+	if _, err := oldHits.FlagsForRows(0, m.meta.Rows+1); err == nil {
 		t.Fatal("cleanup command did not close old hits")
 	}
 	if strings.Contains(m.statusText(), "matches") {
@@ -376,7 +210,7 @@ func TestSearchInteraction(t *testing.T) {
 }
 
 func TestCaseSensitiveSearchThroughUI(t *testing.T) {
-	g, err := parseCSV([]byte("id,name\n1,alpha beta\n2,BETA\n3,Beta\n"), ',', false)
+	g, err := table.ParseCSV([]byte("id,name\n1,alpha beta\n2,BETA\n3,Beta\n"), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,10 +220,10 @@ func TestCaseSensitiveSearchThroughUI(t *testing.T) {
 		t.Fatal("no search command")
 	}
 	m.Update(cmd())
-	if m.hits == nil || m.hits.count() != 1 {
+	if m.hits == nil || m.hits.Count() != 1 {
 		t.Fatalf("hits = %v, want count 1", m.hits)
 	}
-	if !m.isMatch(Pos{Row: 1, Col: 1}) {
+	if !m.isMatch(table.Pos{Row: 1, Col: 1}) {
 		t.Error("hit at (1,1) not highlighted")
 	}
 	if m.row != 1 || m.col != 1 {
@@ -398,14 +232,14 @@ func TestCaseSensitiveSearchThroughUI(t *testing.T) {
 }
 
 func TestEmptyQueryClearsSearch(t *testing.T) {
-	g, err := parseCSV([]byte("a,b\nx,y\n"), ',', false)
+	g, err := table.ParseCSV([]byte("a,b\nx,y\n"), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := makeSearchModel(t, g, 60, 12)
 	cmd := runSearch(t, m, "x")
 	m.Update(cmd())
-	if m.hits == nil || m.hits.count() != 1 {
+	if m.hits == nil || m.hits.Count() != 1 {
 		t.Fatalf("setup hits = %v", m.hits)
 	}
 	oldHits := m.hits
@@ -416,17 +250,17 @@ func TestEmptyQueryClearsSearch(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("empty query with active hits returned no cleanup command")
 	}
-	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err != nil {
+	if _, err := oldHits.FlagsForRows(0, m.meta.Rows+1); err != nil {
 		t.Fatalf("old hits closed synchronously on UI goroutine: %v", err)
 	}
 	cmd()
-	if _, err := oldHits.flagsForRows(0, m.meta.Rows+1); err == nil {
+	if _, err := oldHits.FlagsForRows(0, m.meta.Rows+1); err == nil {
 		t.Fatal("cleanup command did not close old hits")
 	}
 }
 
 func TestStaleSearchResultsIgnored(t *testing.T) {
-	g, err := parseCSV([]byte("a,b\nfoo,bar\n"), ',', false)
+	g, err := table.ParseCSV([]byte("a,b\nfoo,bar\n"), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,18 +287,18 @@ func TestStaleSearchResultsIgnored(t *testing.T) {
 	if cleanup == nil {
 		t.Fatal("stale searchedMsg returned no cleanup command")
 	}
-	if _, _, err := msg1.hits.firstFrom(0, 0); err != nil {
+	if _, _, err := msg1.hits.FirstFrom(0, 0); err != nil {
 		t.Fatalf("stale hits closed synchronously on UI goroutine: %v", err)
 	}
 	cleanup()
-	if _, _, err := msg1.hits.firstFrom(0, 0); err == nil {
+	if _, _, err := msg1.hits.FirstFrom(0, 0); err == nil {
 		t.Fatal("cleanup command did not close stale hit list")
 	}
 	m.Update(cmd2())
-	if m.searchRunning || m.hits == nil || m.hits.count() != 1 || m.hitCount != 1 || m.hitsSpilled {
+	if m.searchRunning || m.hits == nil || m.hits.Count() != 1 || m.hitCount != 1 || m.hitsSpilled {
 		t.Fatalf("current result not applied: running=%v hits=%v count=%d spilled=%v", m.searchRunning, m.hits, m.hitCount, m.hitsSpilled)
 	}
-	if !m.isMatch(Pos{Row: 0, Col: 1}) {
+	if !m.isMatch(table.Pos{Row: 0, Col: 1}) {
 		t.Fatal("current result highlight missing")
 	}
 
@@ -482,13 +316,13 @@ func TestStaleSearchResultsIgnored(t *testing.T) {
 	if m.query != "" || m.hits != nil || m.searchRunning {
 		t.Errorf("late result leaked after clear: query=%q hits=%v running=%v", m.query, m.hits, m.searchRunning)
 	}
-	if m.isMatch(Pos{Row: 0, Col: 1}) {
+	if m.isMatch(table.Pos{Row: 0, Col: 1}) {
 		t.Error("late result leaked highlight after clear")
 	}
 }
 
 func TestSearchZeroMatches(t *testing.T) {
-	g, err := parseCSV([]byte("a,b\nx,y\n"), ',', false)
+	g, err := table.ParseCSV([]byte("a,b\nx,y\n"), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,7 +330,7 @@ func TestSearchZeroMatches(t *testing.T) {
 	m.moveTo(0, 1)
 	cmd := runSearch(t, m, "notfound")
 	m.Update(cmd())
-	if m.hits == nil || m.hits.count() != 0 || m.searchRunning {
+	if m.hits == nil || m.hits.Count() != 0 || m.searchRunning {
 		t.Fatalf("hits=%v running=%v, want empty non-nil list and not running", m.hits, m.searchRunning)
 	}
 	if m.row != 0 || m.col != 1 {

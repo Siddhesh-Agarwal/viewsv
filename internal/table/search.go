@@ -1,4 +1,4 @@
-package main
+package table
 
 import (
 	"context"
@@ -54,9 +54,9 @@ func searchGrid(g *Grid, query string) []Pos {
 
 // search streams the backing file and returns all data cells matching query.
 // The store must not be closed and its scan must have reached EOF.
-func (s *tableStore) search(ctx context.Context, query string, memLimit int) (*hitList, error) {
+func (s *Store) Search(ctx context.Context, query string, memLimit int) (*HitList, error) {
 	if query == "" {
-		return newHitList(memLimit), nil
+		return NewHitList(memLimit), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -65,7 +65,7 @@ func (s *tableStore) search(ctx context.Context, query string, memLimit int) (*h
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, errTableStoreClosed
+		return nil, ErrTableStoreClosed
 	}
 	if !s.done {
 		s.mu.Unlock()
@@ -92,14 +92,14 @@ func (s *tableStore) search(ctx context.Context, query string, memLimit int) (*h
 	r.FieldsPerRecord = -1
 	r.LazyQuotes = true
 
-	hits := newHitList(memLimit)
+	hits := NewHitList(memLimit)
 	if expectHeader {
 		_, err := r.Read()
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}
 		if err != nil {
-			hits.close()
+			hits.Close()
 			return nil, s.wrapScanError(err)
 		}
 	}
@@ -108,25 +108,25 @@ func (s *tableStore) search(ctx context.Context, query string, memLimit int) (*h
 	row := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			hits.close()
+			hits.Close()
 			return nil, err
 		}
 		rec, err := r.Read()
 		if err == io.EOF {
 			if row < expectedRows {
-				hits.close()
+				hits.Close()
 				return nil, s.wrapScanError(io.ErrUnexpectedEOF)
 			}
 			break
 		}
 		if err != nil {
-			hits.close()
+			hits.Close()
 			return nil, s.wrapScanError(err)
 		}
 		for c, value := range rec {
 			if cellMatches(value, query, sensitive) {
-				if err := hits.append(Pos{Row: row, Col: c}); err != nil {
-					hits.close()
+				if err := hits.Append(Pos{Row: row, Col: c}); err != nil {
+					hits.Close()
 					return nil, err
 				}
 			}

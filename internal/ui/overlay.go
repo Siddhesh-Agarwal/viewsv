@@ -1,10 +1,12 @@
-package main
+package ui
 
 import (
 	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/text"
 )
 
 const (
@@ -44,7 +46,7 @@ func (m *Model) popupLayout(w, h int) (innerW, visible int, showTitle, showFoote
 
 // popupValueLines returns the full cell value, escaped and wrapped to innerW.
 func (m *Model) popupValueLines(innerW int) []string {
-	return wrapText(sanitize(m.cellValue), innerW)
+	return text.WrapText(text.Sanitize(m.cellValue), innerW)
 }
 
 func (m *Model) popupMaxScroll() int {
@@ -83,11 +85,11 @@ func (m *Model) cellView(w, h int) string {
 	if showTitle {
 		title := fmt.Sprintf("Row %d, Col %d", m.row+1, m.col+1)
 		if m.col >= 0 && m.col < len(m.meta.Header) {
-			if label := sanitize(m.meta.Header[m.col]); label != "" {
+			if label := text.Sanitize(m.meta.Header[m.col]); label != "" {
 				title += " · " + label
 			}
 		}
-		content = append(content, padLineToWidth(styleTitle.Render(truncate(title, innerW)), innerW))
+		content = append(content, padLineToWidth(styleTitle.Render(text.Truncate(title, innerW)), innerW))
 	}
 	for i := start; i < end; i++ {
 		content = append(content, padRight(lines[i], innerW))
@@ -102,7 +104,7 @@ func (m *Model) cellView(w, h int) string {
 // popupFooter picks the most detailed footer that fits in width cells.
 func popupFooter(start, end, total, visible, width int) string {
 	if total <= visible {
-		return truncate("Enter/Esc close", width)
+		return text.Truncate("Enter/Esc close", width)
 	}
 	candidates := []string{
 		fmt.Sprintf("lines %d-%d of %d · ↑/↓ PgUp/PgDn scroll · Enter/Esc close", start+1, end, total),
@@ -111,17 +113,17 @@ func popupFooter(start, end, total, visible, width int) string {
 		fmt.Sprintf("%d-%d/%d · Esc close", start+1, end, total),
 	}
 	for _, c := range candidates {
-		if displayWidth(c) <= width {
+		if text.DisplayWidth(c) <= width {
 			return c
 		}
 	}
-	return truncate(candidates[len(candidates)-1], width)
+	return text.Truncate(candidates[len(candidates)-1], width)
 }
 
 func helpBodyLines(innerW int) []string {
 	var body []string
 	for _, entry := range helpEntries {
-		body = append(body, wrapText(entry, innerW)...)
+		body = append(body, text.WrapText(entry, innerW)...)
 	}
 	return body
 }
@@ -153,7 +155,7 @@ func (m *Model) clampHelpScroll() {
 
 func helpFooter(start, end, total, visible, width int) string {
 	if total <= visible {
-		return truncate("? or Esc to close", width)
+		return text.Truncate("? or Esc to close", width)
 	}
 	candidates := []string{
 		"↑/↓ PgUp/PgDn scroll · ? or Esc close",
@@ -161,11 +163,11 @@ func helpFooter(start, end, total, visible, width int) string {
 		"↑/↓ · Esc close",
 	}
 	for _, c := range candidates {
-		if displayWidth(c) <= width {
+		if text.DisplayWidth(c) <= width {
 			return c
 		}
 	}
-	return truncate(candidates[len(candidates)-1], width)
+	return text.Truncate(candidates[len(candidates)-1], width)
 }
 
 func (m *Model) helpView(w, h int) string {
@@ -181,7 +183,7 @@ func (m *Model) helpView(w, h int) string {
 		if len(body) > visible {
 			title = fmt.Sprintf("viewsv — keys (%d-%d/%d)", start+1, end, len(body))
 		}
-		content = append(content, padLineToWidth(styleTitle.Render(truncate(title, innerW)), innerW))
+		content = append(content, padLineToWidth(styleTitle.Render(text.Truncate(title, innerW)), innerW))
 	}
 	for i := start; i < end; i++ {
 		content = append(content, padRight(body[i], innerW))

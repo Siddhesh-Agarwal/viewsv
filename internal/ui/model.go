@@ -1,51 +1,66 @@
-package main
+package ui
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
 )
 
+// hitList is the subset of table.HitList that the UI needs for navigation,
+// highlighting, and cleanup.
+type hitList interface {
+	Count() int
+	InMemory() bool
+	FirstFrom(row, col int) (table.Pos, bool, error)
+	NextFrom(row, col int) (table.Pos, bool, error)
+	PrevFrom(row, col int) (table.Pos, bool, error)
+	FlagsForRows(startRow, endRow int) (map[table.Pos]struct{}, error)
+	Close() error
+}
+
 type openedMsg struct {
-	store *tableStore
-	res   scanResult
+	store *table.Store
+	res   table.ScanResult
 	err   error
 }
 
-func openTableCmd(opts tableOptions) tea.Cmd {
+func openTableCmd(opts table.Options) tea.Cmd {
 	return func() tea.Msg {
-		st, err := openTable(opts)
+		st, err := table.Open(opts)
 		if err != nil {
 			return openedMsg{err: err}
 		}
-		res := st.scan(opts.limits.initialScanRows)
+		res := st.Scan(opts.Limits.InitialScanRows)
 		return openedMsg{store: st, res: res}
 	}
 }
 
 type scannedMsg struct {
-	res scanResult
+	res table.ScanResult
 }
 
-func scanCmd(store *tableStore, maxRows int) tea.Cmd {
+func scanCmd(store *table.Store, maxRows int) tea.Cmd {
 	return func() tea.Msg {
-		return scannedMsg{res: store.scan(maxRows)}
+		return scannedMsg{res: store.Scan(maxRows)}
 	}
 }
 
 type blockMsg struct {
 	row   int
-	block dataBlock
+	block table.DataBlock
 	err   error
 }
 
-func loadBlockCmd(store *tableStore, row int) tea.Cmd {
+func loadBlockCmd(store *table.Store, row int) tea.Cmd {
 	return func() tea.Msg {
-		b, err := store.loadBlock(row)
+		b, err := store.LoadBlock(row)
 		return blockMsg{row: row, block: b, err: err}
 	}
 }
@@ -53,14 +68,18 @@ func loadBlockCmd(store *tableStore, row int) tea.Cmd {
 type searchedMsg struct {
 	seq   int
 	query string
-	hits  *hitList
+	hits  hitList
 	err   error
 }
 
-func searchCmd(ctx context.Context, seq int, store *tableStore, query string, memLimit int) tea.Cmd {
+func searchCmd(ctx context.Context, seq int, store *table.Store, query string, memLimit int) tea.Cmd {
 	return func() tea.Msg {
-		hits, err := store.search(ctx, query, memLimit)
-		return searchedMsg{seq: seq, query: query, hits: hits, err: err}
+		hits, err := store.Search(ctx, query, memLimit)
+		var hl hitList
+		if hits != nil {
+			hl = hits
+		}
+		return searchedMsg{seq: seq, query: query, hits: hl, err: err}
 	}
 }
 
@@ -75,25 +94,25 @@ const (
 type matchMsg struct {
 	seq  int
 	kind matchKind
-	pos  Pos
+	pos  table.Pos
 	ok   bool
 	err  error
 }
 
-func matchQueryCmd(hits *hitList, seq int, kind matchKind, row, col int) tea.Cmd {
+func matchQueryCmd(hits hitList, seq int, kind matchKind, row, col int) tea.Cmd {
 	return func() tea.Msg {
 		var (
-			pos Pos
+			pos table.Pos
 			ok  bool
 			err error
 		)
 		switch kind {
 		case matchFirst:
-			pos, ok, err = hits.firstFrom(row, col)
+			pos, ok, err = hits.FirstFrom(row, col)
 		case matchNext:
-			pos, ok, err = hits.nextFrom(row, col)
+			pos, ok, err = hits.NextFrom(row, col)
 		case matchPrev:
-			pos, ok, err = hits.prevFrom(row, col)
+			pos, ok, err = hits.PrevFrom(row, col)
 		}
 		return matchMsg{seq: seq, kind: kind, pos: pos, ok: ok, err: err}
 	}
@@ -102,31 +121,31 @@ func matchQueryCmd(hits *hitList, seq int, kind matchKind, row, col int) tea.Cmd
 type flagsMsg struct {
 	seq      int
 	startRow int
-	flags    map[Pos]struct{}
+	flags    map[table.Pos]struct{}
 	err      error
 }
 
-func flagsQueryCmd(hits *hitList, seq, startRow, endRow int) tea.Cmd {
+func flagsQueryCmd(hits hitList, seq, startRow, endRow int) tea.Cmd {
 	return func() tea.Msg {
-		flags, err := hits.flagsForRows(startRow, endRow)
+		flags, err := hits.FlagsForRows(startRow, endRow)
 		return flagsMsg{seq: seq, startRow: startRow, flags: flags, err: err}
 	}
 }
 
 // cleanupHitsCmd disposes of a detached hit list off the UI goroutine.
-func cleanupHitsCmd(hits *hitList) tea.Cmd {
+func cleanupHitsCmd(hits hitList) tea.Cmd {
 	if hits == nil {
 		return nil
 	}
 	return func() tea.Msg {
-		hits.close()
+		hits.Close()
 		return nil
 	}
 }
 
 // cleanupAndSearchCmd disposes of an obsolete hit list and then runs search,
 // both off the UI goroutine, returning the search result.
-func cleanupAndSearchCmd(old *hitList, search tea.Cmd) tea.Cmd {
+func cleanupAndSearchCmd(old hitList, search tea.Cmd) tea.Cmd {
 	if old == nil {
 		return search
 	}
@@ -134,7 +153,7 @@ func cleanupAndSearchCmd(old *hitList, search tea.Cmd) tea.Cmd {
 		return cleanupHitsCmd(old)
 	}
 	return func() tea.Msg {
-		old.close()
+		old.Close()
 		return search()
 	}
 }
@@ -163,15 +182,15 @@ type Model struct {
 	filename  string // display name
 	delimiter rune   // delimiter override; 0 means auto
 	noHeader  bool
-	lim       limits
+	lim       table.Limits
 	stdin     io.Reader
 
 	// Loaded data.
-	store          *tableStore
-	meta           tableSnapshot
+	store          *table.Store
+	meta           table.Snapshot
 	loaded         bool
 	loadErr        error
-	cache          *blockCache
+	cache          *table.BlockCache
 	pendingLoadRow int // -1 when idle
 	closed         bool
 
@@ -190,7 +209,7 @@ type Model struct {
 	searchRunning     bool // async scan in flight
 	searchSeq         int  // invalidates stale results
 	searchCancel      context.CancelFunc
-	hits              *hitList
+	hits              hitList
 	hitCount          int  // cached immutable metadata from hits
 	hitsSpilled       bool // true when hits are backed by a spill file
 	searchErr         string
@@ -205,11 +224,11 @@ type Model struct {
 	cellValue  string
 }
 
-func newModel(file, filename string, delimiter rune, noHeader bool) *Model {
-	return newModelWithLimits(file, filename, delimiter, noHeader, defaultLimits())
+func NewModel(file, filename string, delimiter rune, noHeader bool) *Model {
+	return newModelWithLimits(file, filename, delimiter, noHeader, table.DefaultLimits())
 }
 
-func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, lim limits) *Model {
+func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, lim table.Limits) *Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.Placeholder = "search"
@@ -222,21 +241,21 @@ func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, li
 		noHeader:          noHeader,
 		lim:               lim,
 		stdin:             os.Stdin,
-		cache:             newBlockCache(lim.cacheBytes),
+		cache:             table.NewBlockCache(lim.CacheBytes),
 		pendingLoadRow:    -1,
 		pendingFlagsStart: -1,
 		input:             ti,
 	}
 }
 
-func (m *Model) tableOptions() tableOptions {
-	return tableOptions{
-		file:      m.file,
-		filename:  m.filename,
-		delimiter: m.delimiter,
-		noHeader:  m.noHeader,
-		limits:    m.lim,
-		stdin:     m.stdin,
+func (m *Model) tableOptions() table.Options {
+	return table.Options{
+		File:      m.file,
+		Filename:  m.filename,
+		Delimiter: m.delimiter,
+		NoHeader:  m.noHeader,
+		Limits:    m.lim,
+		Stdin:     m.stdin,
 	}
 }
 
@@ -245,35 +264,50 @@ func (m *Model) Init() tea.Cmd {
 }
 
 // adoptHits installs hits as the active hit list and caches its immutable
-// count and storage kind so Update/View never need to lock hitList.mu.
-func (m *Model) adoptHits(hits *hitList) {
+// count and storage kind so Update/View never need to call hit list methods.
+func (m *Model) adoptHits(hits hitList) {
 	m.hits = hits
 	if hits == nil {
 		m.hitCount = 0
 		m.hitsSpilled = false
 		return
 	}
-	m.hitCount = hits.count()
-	m.hitsSpilled = !hits.inMemory()
+	m.hitCount = hits.Count()
+	m.hitsSpilled = !hits.InMemory()
 }
 
 // close is idempotent cleanup: cancel any search, close hits and the store,
 // and drop cached blocks.
-func (m *Model) close() {
+func (m *Model) Close() {
 	if m.closed {
 		return
 	}
 	if hits := m.cancelSearch(); hits != nil {
-		hits.close()
+		hits.Close()
 	}
 	m.searchRunning = false
 	if m.store != nil {
-		m.store.close()
+		m.store.Close()
 	}
 	if m.cache != nil {
-		m.cache.clear()
+		m.cache.Clear()
 	}
 	m.closed = true
+}
+
+// FinishModel closes the model before the program exits, including error
+// exits, and returns the process exit code for the finished run.
+func FinishModel(m *Model, final tea.Model, runErr error, stderr io.Writer) int {
+	defer m.Close()
+	if runErr != nil {
+		fmt.Fprintf(stderr, "viewsv: %v\n", runErr)
+		return 1
+	}
+	if fm, ok := final.(*Model); ok && fm.loadErr != nil {
+		fmt.Fprintf(stderr, "viewsv: %v\n", fm.loadErr)
+		return 1
+	}
+	return 0
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -307,7 +341,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmds []tea.Cmd
 		if msg.res.Err == nil && !msg.res.Done {
-			cmds = append(cmds, scanCmd(m.store, m.lim.scanBatchRows))
+			cmds = append(cmds, scanCmd(m.store, m.lim.ScanBatchRows))
 		}
 		cmds = append(cmds, m.ensureLoadCmd(), m.ensureFlagsCmd())
 		return m, batch(cmds...)
@@ -322,7 +356,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmds []tea.Cmd
 		if m.loadErr == nil && !m.closed && msg.res.Err == nil && !msg.res.Done {
-			cmds = append(cmds, scanCmd(m.store, m.lim.scanBatchRows))
+			cmds = append(cmds, scanCmd(m.store, m.lim.ScanBatchRows))
 		}
 		cmds = append(cmds, m.ensureLoadCmd(), m.ensureFlagsCmd())
 		return m, batch(cmds...)
@@ -340,13 +374,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		blockStart := msg.block.Ref.StartRow
 		blockEnd := blockStart + msg.block.Ref.Rows
 		if blockStart < visEnd && blockEnd > visStart {
-			m.cache.addProtected(msg.block, visStart, visEnd)
+			m.cache.AddProtected(msg.block, visStart, visEnd)
 			if m.hits != nil && !m.hitsSpilled {
-				flags, err := m.hits.flagsForRows(blockStart, blockEnd)
+				flags, err := m.hits.FlagsForRows(blockStart, blockEnd)
 				if err != nil {
 					m.searchErr = err.Error()
 				} else {
-					m.cache.setFlags(blockStart, m.searchSeq, flags)
+					m.cache.SetFlags(blockStart, m.searchSeq, flags)
 				}
 			}
 		}
@@ -361,7 +395,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.searchErr = msg.err.Error()
 			return m, nil
 		}
-		m.cache.setFlags(msg.startRow, msg.seq, msg.flags)
+		m.cache.SetFlags(msg.startRow, msg.seq, msg.flags)
 		return m, m.ensureFlagsCmd()
 
 	case searchedMsg:
@@ -392,17 +426,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, batch(cleanup, m.ensureLoadCmd(), m.ensureFlagsCmd())
 		}
 		if !m.hitsSpilled {
-			for _, cb := range m.cache.allBlocks() {
+			for _, cb := range m.cache.AllBlocks() {
 				start := cb.Ref.StartRow
-				flags, err := m.hits.flagsForRows(start, start+cb.Ref.Rows)
+				flags, err := m.hits.FlagsForRows(start, start+cb.Ref.Rows)
 				if err != nil {
 					m.searchErr = err.Error()
 					break
 				}
-				m.cache.setFlags(start, m.searchSeq, flags)
+				m.cache.SetFlags(start, m.searchSeq, flags)
 			}
 			if m.searchErr == "" && !m.showCell && !m.showHelp && !m.searching {
-				if pos, ok, err := m.hits.firstFrom(m.row, m.col); err != nil {
+				if pos, ok, err := m.hits.FirstFrom(m.row, m.col); err != nil {
 					m.searchErr = err.Error()
 				} else if ok {
 					m.moveTo(pos.Row, pos.Col)
@@ -443,14 +477,14 @@ func (m *Model) visibleRowRange() (int, int) {
 
 // applyScan installs the latest metadata snapshot, caches any returned blocks
 // intersecting the visible viewport, and clamps the cursor to known rows.
-func (m *Model) applyScan(res scanResult) {
+func (m *Model) applyScan(res table.ScanResult) {
 	m.meta = res.Snapshot
 	start, end := m.visibleRowRange()
 	for _, b := range res.Blocks {
 		bStart := b.Ref.StartRow
 		bEnd := bStart + b.Ref.Rows
 		if bEnd > start && bStart < end {
-			m.cache.addProtected(b, start, end)
+			m.cache.AddProtected(b, start, end)
 		}
 	}
 	m.syncViewport()
@@ -464,7 +498,7 @@ func (m *Model) ensureLoadCmd() tea.Cmd {
 	end := min(m.topRow+m.rowsHeight(), m.meta.Rows)
 	missing := -1
 	for r := m.topRow; r < end; r++ {
-		if m.cache.lookup(r) == nil && missing < 0 {
+		if m.cache.Lookup(r) == nil && missing < 0 {
 			missing = r
 		}
 	}
@@ -483,8 +517,8 @@ func (m *Model) ensureFlagsCmd() tea.Cmd {
 		return nil
 	}
 	end := min(m.topRow+m.rowsHeight(), m.meta.Rows)
-	for _, cb := range m.cache.visibleBlocks(m.topRow, end) {
-		if cb.flagsSeq != m.searchSeq {
+	for _, cb := range m.cache.VisibleBlocks(m.topRow, end) {
+		if cb.FlagsSeq != m.searchSeq {
 			m.pendingFlagsStart = cb.Ref.StartRow
 			return flagsQueryCmd(m.hits, m.searchSeq, cb.Ref.StartRow, cb.Ref.StartRow+cb.Ref.Rows)
 		}
@@ -498,7 +532,7 @@ func (m *Model) cellAt(row, col int) (string, bool) {
 	if m.cache == nil {
 		return "", false
 	}
-	cb := m.cache.lookup(row)
+	cb := m.cache.Lookup(row)
 	if cb == nil {
 		return "", false
 	}
@@ -513,15 +547,15 @@ func (m *Model) cellAt(row, col int) (string, bool) {
 }
 
 // isMatch reports whether pos is highlighted under the current search.
-func (m *Model) isMatch(pos Pos) bool {
+func (m *Model) isMatch(pos table.Pos) bool {
 	if m.cache == nil {
 		return false
 	}
-	cb := m.cache.lookup(pos.Row)
-	if cb == nil || cb.flagsSeq != m.searchSeq {
+	cb := m.cache.Lookup(pos.Row)
+	if cb == nil || cb.FlagsSeq != m.searchSeq {
 		return false
 	}
-	_, ok := cb.flags[pos]
+	_, ok := cb.Flags[pos]
 	return ok
 }
 
@@ -636,7 +670,7 @@ func (m *Model) pageBy(delta int) {
 // cancelSearch cancels any in-flight search, detaches the active hit list, and
 // drops cached match flags. The returned hit list must be disposed off the UI
 // goroutine via cleanupHitsCmd (or closed during shutdown).
-func (m *Model) cancelSearch() *hitList {
+func (m *Model) cancelSearch() hitList {
 	if m.searchCancel != nil {
 		m.searchCancel()
 		m.searchCancel = nil
@@ -646,7 +680,7 @@ func (m *Model) cancelSearch() *hitList {
 	m.hitCount = 0
 	m.hitsSpilled = false
 	if m.cache != nil {
-		m.cache.clearFlags()
+		m.cache.ClearFlags()
 	}
 	m.matchPending = false
 	m.pendingFlagsStart = -1
@@ -691,7 +725,7 @@ func (m *Model) submitSearch() tea.Cmd {
 	m.searchRunning = true
 	ctx, cancel := context.WithCancel(context.Background())
 	m.searchCancel = cancel
-	return cleanupAndSearchCmd(old, searchCmd(ctx, m.searchSeq, m.store, query, m.lim.hitMemBytes))
+	return cleanupAndSearchCmd(old, searchCmd(ctx, m.searchSeq, m.store, query, m.lim.HitMemBytes))
 }
 
 func (m *Model) matchStep(kind matchKind) tea.Cmd {
@@ -700,17 +734,17 @@ func (m *Model) matchStep(kind matchKind) tea.Cmd {
 	}
 	if !m.hitsSpilled {
 		var (
-			pos Pos
+			pos table.Pos
 			ok  bool
 			err error
 		)
 		switch kind {
 		case matchNext:
-			pos, ok, err = m.hits.nextFrom(m.row, m.col)
+			pos, ok, err = m.hits.NextFrom(m.row, m.col)
 		case matchPrev:
-			pos, ok, err = m.hits.prevFrom(m.row, m.col)
+			pos, ok, err = m.hits.PrevFrom(m.row, m.col)
 		case matchFirst:
-			pos, ok, err = m.hits.firstFrom(m.row, m.col)
+			pos, ok, err = m.hits.FirstFrom(m.row, m.col)
 		}
 		if err != nil {
 			m.searchErr = err.Error()

@@ -111,13 +111,10 @@ go vet ./...
 go test ./...
 ```
 
-Code layout (single `main` package):
+Code layout:
 
 - `main.go` — flags, input source detection, TTY wiring
-- `parse.go` — BOM handling, delimiter detection, `encoding/csv` parsing, text safety/width helpers
-- `search.go` — case rules, grid search, match navigation
-- `model.go` — Bubble Tea model, async load/search commands, navigation and overlays state
-- `view.go` — table, status bar, loading/error rendering
-- `overlay.go` — cell popup and help overlay
-- `style.go` — Lip Gloss styles
-- `*_test.go` — table-driven tests for parsing, search, navigation, layout, and overlays
+- `internal/text/` — terminal-safe sanitization, display widths, truncation, wrapping
+- `internal/table/` — BOM/delimiter parsing, input sources, lazy table store, block cache, checkpoint index, hit list, search
+- `internal/ui/` — Bubble Tea model, rendering, overlays, Lip Gloss styles
+- `*_test.go` in each package — table-driven tests for parsing, search, indexing, navigation, layout, and overlays

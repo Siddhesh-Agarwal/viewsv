@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"strings"
@@ -6,11 +6,13 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
 )
 
 func TestCellPopupShowsFullValueAndScrolls(t *testing.T) {
 	longVal := "start-" + strings.Repeat("middle ", 20) + "ENDMARK"
-	g, err := parseCSV([]byte("a,b\nx,\""+longVal+"\"\n"), ',', false)
+	g, err := table.ParseCSV([]byte("a,b\nx,\""+longVal+"\"\n"), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,12 +85,12 @@ func TestCellPopupShowsFullValueAndScrolls(t *testing.T) {
 }
 
 func TestCellPopupOnEmptyAndHeaderOnlyGrids(t *testing.T) {
-	empty := newLoadedModel(t, "", ',', false, 40, 10, defaultLimits())
+	empty := newLoadedModel(t, "", ',', false, 40, 10, table.DefaultLimits())
 	empty.handleKey(keyMsg("enter"))
 	if empty.showCell {
 		t.Error("popup opened on empty file")
 	}
-	headerOnly := newLoadedModel(t, "a,b\n", ',', false, 40, 10, defaultLimits())
+	headerOnly := newLoadedModel(t, "a,b\n", ',', false, 40, 10, table.DefaultLimits())
 	headerOnly.handleKey(keyMsg("enter"))
 	if headerOnly.showCell {
 		t.Error("popup opened with no data rows")
@@ -97,7 +99,7 @@ func TestCellPopupOnEmptyAndHeaderOnlyGrids(t *testing.T) {
 
 func TestCellPopupSizesAndResize(t *testing.T) {
 	longVal := strings.Repeat("word ", 200)
-	g, err := parseCSV([]byte("a,b\nx,\""+longVal+"\"\n"), ',', false)
+	g, err := table.ParseCSV([]byte("a,b\nx,\""+longVal+"\"\n"), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +133,7 @@ func TestCellPopupSizesAndResize(t *testing.T) {
 }
 
 func TestHelpOverlay(t *testing.T) {
-	m := newLoadedModel(t, "a,b\n1,2\n3,4\n", ',', false, 60, 20, defaultLimits())
+	m := newLoadedModel(t, "a,b\n1,2\n3,4\n", ',', false, 60, 20, table.DefaultLimits())
 	m.handleKey(keyMsg("?"))
 	if !m.showHelp {
 		t.Fatal("? did not open help")
@@ -174,7 +176,7 @@ func TestHelpOverlay(t *testing.T) {
 }
 
 func TestHelpScrollsOnSmallTerminal(t *testing.T) {
-	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 60, 12, defaultLimits())
+	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 60, 12, table.DefaultLimits())
 	m.handleKey(keyMsg("?"))
 	if !m.showHelp {
 		t.Fatal("help did not open")
@@ -228,7 +230,7 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 }
 
 func TestHelpOverlaySizes(t *testing.T) {
-	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 60, 20, defaultLimits())
+	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 60, 20, table.DefaultLimits())
 	m.handleKey(keyMsg("?"))
 	sizes := [][2]int{{20, 5}, {20, 6}, {20, 7}, {20, 12}, {20, 24}, {40, 10}, {80, 24}, {120, 40}}
 	for _, sz := range sizes {
@@ -238,10 +240,10 @@ func TestHelpOverlaySizes(t *testing.T) {
 }
 
 func TestHelpKeepsSearchState(t *testing.T) {
-	m := newLoadedModel(t, "a,b\nfoo,bar\n", ',', false, 60, 12, defaultLimits())
+	m := newLoadedModel(t, "a,b\nfoo,bar\n", ',', false, 60, 12, table.DefaultLimits())
 	cmd := runSearch(t, m, "foo")
 	m.Update(cmd())
-	if m.hits == nil || m.hits.count() != 1 {
+	if m.hits == nil || m.hits.Count() != 1 {
 		t.Fatalf("setup hits = %v", m.hits)
 	}
 	m.handleKey(keyMsg("?"))
@@ -252,7 +254,7 @@ func TestHelpKeepsSearchState(t *testing.T) {
 	if m.showHelp {
 		t.Error("help still open")
 	}
-	if m.query != "foo" || m.hits == nil || m.hits.count() != 1 {
+	if m.query != "foo" || m.hits == nil || m.hits.Count() != 1 {
 		t.Errorf("closing help cleared search: query=%q hits=%v", m.query, m.hits)
 	}
 	if !strings.Contains(m.statusText(), "1 match") || strings.Contains(m.statusText(), "1 matches") {
@@ -261,7 +263,7 @@ func TestHelpKeepsSearchState(t *testing.T) {
 }
 
 func TestQuitWhilePopupOpen(t *testing.T) {
-	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 40, 10, defaultLimits())
+	m := newLoadedModel(t, "a,b\n1,2\n", ',', false, 40, 10, table.DefaultLimits())
 	m.handleKey(keyMsg("enter"))
 	if !m.showCell {
 		t.Fatal("popup did not open")

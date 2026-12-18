@@ -9,6 +9,10 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/term"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
+	"github.com/siddhesh-agarwal/viewsv/internal/text"
+	"github.com/siddhesh-agarwal/viewsv/internal/ui"
 )
 
 const version = "0.1.0"
@@ -59,7 +63,7 @@ func (d *delimiterFlag) String() string {
 }
 
 func (d *delimiterFlag) Set(s string) error {
-	r, err := parseDelimiterFlag(s)
+	r, err := table.ParseDelimiterFlag(s)
 	if err != nil {
 		return err
 	}
@@ -100,21 +104,6 @@ func parseArgs(args []string) (options, error) {
 	return opts, nil
 }
 
-// finishModel closes the model before main returns, including error exits, and
-// returns the process exit code for the finished run.
-func finishModel(m *Model, final tea.Model, runErr error, stderr io.Writer) int {
-	defer m.close()
-	if runErr != nil {
-		fmt.Fprintf(stderr, "viewsv: %v\n", runErr)
-		return 1
-	}
-	if fm, ok := final.(*Model); ok && fm.loadErr != nil {
-		fmt.Fprintf(stderr, "viewsv: %v\n", fm.loadErr)
-		return 1
-	}
-	return 0
-}
-
 func main() {
 	opts, err := parseArgs(os.Args[1:])
 	if err != nil {
@@ -139,7 +128,7 @@ func main() {
 
 	name := "<stdin>"
 	if opts.file != "" {
-		name = sanitize(filepath.Base(opts.file))
+		name = text.Sanitize(filepath.Base(opts.file))
 	}
 
 	progOpts := []tea.ProgramOption{tea.WithAltScreen()}
@@ -155,11 +144,10 @@ func main() {
 		progOpts = append(progOpts, tea.WithInput(tty))
 	}
 
-	m := newModel(opts.file, name, opts.delimiter, opts.noHeader)
-	defer m.close()
+	m := ui.NewModel(opts.file, name, opts.delimiter, opts.noHeader)
 	p := tea.NewProgram(m, progOpts...)
 	final, err := p.Run()
-	if code := finishModel(m, final, err, os.Stderr); code != 0 {
+	if code := ui.FinishModel(m, final, err, os.Stderr); code != 0 {
 		os.Exit(code)
 	}
 }

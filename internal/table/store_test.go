@@ -1,4 +1,4 @@
-package main
+package table
 
 import (
 	"errors"
@@ -9,25 +9,27 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/text"
 )
 
-func mustOpenStore(t *testing.T, csv string, noHeader bool, lim limits) *tableStore {
+func mustOpenStore(t *testing.T, csv string, noHeader bool, lim Limits) *Store {
 	t.Helper()
-	st, err := openTable(tableOptions{
-		filename: "t.csv", delimiter: ',', noHeader: noHeader,
-		limits: lim, stdin: strings.NewReader(csv),
+	st, err := Open(Options{
+		Filename: "t.csv", Delimiter: ',', NoHeader: noHeader,
+		Limits: lim, Stdin: strings.NewReader(csv),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.close() })
+	t.Cleanup(func() { st.Close() })
 	return st
 }
 
-func drainStore(t *testing.T, st *tableStore, lim limits) (blocks []dataBlock, final tableSnapshot) {
+func drainStore(t *testing.T, st *Store, lim Limits) (blocks []DataBlock, final Snapshot) {
 	t.Helper()
 	for {
-		res := st.scan(lim.scanBatchRows)
+		res := st.Scan(lim.ScanBatchRows)
 		if res.Err != nil {
 			t.Fatal(res.Err)
 		}
@@ -45,7 +47,7 @@ func paddedRecord(rec []string, cols int) []string {
 	return out
 }
 
-func reconstructedRows(blocks []dataBlock, cols int) [][]string {
+func reconstructedRows(blocks []DataBlock, cols int) [][]string {
 	rows := make([][]string, 0)
 	for _, b := range blocks {
 		for _, rec := range b.Rows {
@@ -77,12 +79,12 @@ func TestWidthsForMatchesColumnWidths(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			g, err := parseCSV([]byte(tc.in), ',', tc.noHeader)
+			g, err := ParseCSV([]byte(tc.in), ',', tc.noHeader)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := widthsFor(g.Header, g.Rows, g.Cols, maxColWidth)
-			want := columnWidths(g, maxColWidth)
+			got := text.WidthsFor(g.Header, g.Rows, g.Cols, maxColWidth)
+			want := text.WidthsFor(g.Header, g.Rows, g.Cols, maxColWidth)
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("widthsFor = %v, want %v", got, want)
 			}
@@ -91,11 +93,11 @@ func TestWidthsForMatchesColumnWidths(t *testing.T) {
 }
 
 func TestStoreScanMatchesEagerParser(t *testing.T) {
-	lim := defaultLimits()
-	lim.blockMaxRows = 2
-	lim.scanBatchRows = 3
-	lim.blockMaxBytes = 13
-	lim.checkpointMemBytes = 24
+	lim := DefaultLimits()
+	lim.BlockMaxRows = 2
+	lim.ScanBatchRows = 3
+	lim.BlockMaxBytes = 13
+	lim.CheckpointMemBytes = 24
 
 	fixtures := []struct {
 		name     string
@@ -127,32 +129,32 @@ func TestStoreScanMatchesEagerParser(t *testing.T) {
 
 	for _, tc := range fixtures {
 		t.Run(tc.name, func(t *testing.T) {
-			var st *tableStore
+			var st *Store
 			var err error
 			if tc.sniff {
-				st, err = openTable(tableOptions{
-					filename: "data.txt", limits: lim,
-					stdin: strings.NewReader(tc.in),
+				st, err = Open(Options{
+					Filename: "data.txt", Limits: lim,
+					Stdin: strings.NewReader(tc.in),
 				})
 			} else {
-				st, err = openTable(tableOptions{
-					filename: "t.csv", delimiter: tc.delim, noHeader: tc.noHeader,
-					limits: lim, stdin: strings.NewReader(tc.in),
+				st, err = Open(Options{
+					Filename: "t.csv", Delimiter: tc.delim, NoHeader: tc.noHeader,
+					Limits: lim, Stdin: strings.NewReader(tc.in),
 				})
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.close()
+			defer st.Close()
 
 			blocks, final := drainStore(t, st, lim)
 			gotRows := reconstructedRows(blocks, final.Cols)
 
-			oracle, err := parseCSV([]byte(tc.in), tc.delim, tc.noHeader)
+			oracle, err := ParseCSV([]byte(tc.in), tc.delim, tc.noHeader)
 			if err != nil {
-				t.Fatalf("oracle parseCSV: %v", err)
+				t.Fatalf("oracle ParseCSV: %v", err)
 			}
-			wantWidths := columnWidths(oracle, maxColWidth)
+			wantWidths := text.WidthsFor(oracle.Header, oracle.Rows, oracle.Cols, maxColWidth)
 			if final.Indexing {
 				t.Errorf("final.Indexing = true, want false")
 			}
@@ -203,24 +205,24 @@ func TestStoreSniffDelimiterTrimsPartialSampleRecord(t *testing.T) {
 		t.Fatalf("eager delimiter = %q, want semicolon for fixture", want)
 	}
 
-	lim := defaultLimits()
-	st, err := openTable(tableOptions{
-		filename: "data.txt", limits: lim, stdin: strings.NewReader(data),
+	lim := DefaultLimits()
+	st, err := Open(Options{
+		Filename: "data.txt", Limits: lim, Stdin: strings.NewReader(data),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.close() })
+	t.Cleanup(func() { st.Close() })
 	if st.delim != want {
 		t.Fatalf("lazy delimiter = %q, want eager delimiter %q", st.delim, want)
 	}
 }
 
 func TestStoreProvisionalThenFinalLayout(t *testing.T) {
-	lim := defaultLimits()
-	lim.blockMaxRows, lim.scanBatchRows = 1, 1
+	lim := DefaultLimits()
+	lim.BlockMaxRows, lim.ScanBatchRows = 1, 1
 	st := mustOpenStore(t, "a,b\nx,y\nwwwww,z,extra\n", false, lim)
-	res := st.scan(1)
+	res := st.Scan(1)
 	if res.Done || res.Snapshot.Rows != 1 || res.Snapshot.Cols != 2 ||
 		len(res.Snapshot.Widths) != 2 || res.Snapshot.Widths[0] != 1 {
 		t.Fatalf("provisional = done:%v %+v", res.Done, res.Snapshot)
@@ -236,15 +238,15 @@ func TestStoreProvisionalThenFinalLayout(t *testing.T) {
 
 func TestStoreReloadsBlocksWithQuotedNewlinesBOMAndRaggedRows(t *testing.T) {
 	const fixture = "\xef\xbb\xbfa,b\r\n\"line1\r\nline2\",x\r\n3\r\n4,5,6\r\n"
-	lim := defaultLimits()
-	lim.blockMaxRows = 2
-	lim.blockMaxBytes = 12
-	lim.checkpointMemBytes = 24
+	lim := DefaultLimits()
+	lim.BlockMaxRows = 2
+	lim.BlockMaxBytes = 12
+	lim.CheckpointMemBytes = 24
 
 	st := mustOpenStore(t, fixture, false, lim)
 	_, final := drainStore(t, st, lim)
 
-	oracle, err := parseCSV([]byte(fixture), ',', false)
+	oracle, err := ParseCSV([]byte(fixture), ',', false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +255,7 @@ func TestStoreReloadsBlocksWithQuotedNewlinesBOMAndRaggedRows(t *testing.T) {
 	}
 
 	for row := 0; row < final.Rows; row++ {
-		blk, err := st.loadBlock(row)
+		blk, err := st.LoadBlock(row)
 		if err != nil {
 			t.Fatalf("loadBlock(%d): %v", row, err)
 		}
@@ -270,15 +272,15 @@ func TestStoreReloadsBlocksWithQuotedNewlinesBOMAndRaggedRows(t *testing.T) {
 	}
 
 	for _, row := range []int{final.Rows, final.Rows + 5} {
-		if _, err := st.loadBlock(row); err == nil {
+		if _, err := st.LoadBlock(row); err == nil {
 			t.Errorf("loadBlock(%d) = nil error, want error", row)
 		}
 	}
 }
 
 func TestStoreScannedBlocksKeepRawRaggedRecords(t *testing.T) {
-	lim := defaultLimits()
-	lim.blockMaxRows = 1
+	lim := DefaultLimits()
+	lim.BlockMaxRows = 1
 	st := mustOpenStore(t, "a,b,c\n1\n2,3\n", false, lim)
 	blocks, final := drainStore(t, st, lim)
 	if final.Cols != 3 || len(blocks) != 2 {
@@ -289,7 +291,7 @@ func TestStoreScannedBlocksKeepRawRaggedRecords(t *testing.T) {
 		if len(block.Rows) != 1 || !reflect.DeepEqual(block.Rows[0], want[row]) {
 			t.Fatalf("scanned block %d rows = %#v, want raw record %#v", row, block.Rows, want[row])
 		}
-		loaded, err := st.loadBlock(row)
+		loaded, err := st.LoadBlock(row)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -300,9 +302,9 @@ func TestStoreScannedBlocksKeepRawRaggedRecords(t *testing.T) {
 }
 
 func TestStoreSingleOversizedRowIsItsOwnBlock(t *testing.T) {
-	lim := defaultLimits()
-	lim.blockMaxRows = 50
-	lim.blockMaxBytes = 1
+	lim := DefaultLimits()
+	lim.BlockMaxRows = 50
+	lim.BlockMaxBytes = 1
 
 	st := mustOpenStore(t, "a,b\n1,2\n3,4\n5,6\n", false, lim)
 	blocks, final := drainStore(t, st, lim)
@@ -329,8 +331,8 @@ func TestStoreSingleOversizedRowIsItsOwnBlock(t *testing.T) {
 }
 
 func TestStoreScanDoesNotWaitForEOF(t *testing.T) {
-	lim := defaultLimits()
-	lim.blockMaxRows = 1
+	lim := DefaultLimits()
+	lim.BlockMaxRows = 1
 
 	pr, pw := io.Pipe()
 	writeDone := make(chan error, 1)
@@ -343,18 +345,18 @@ func TestStoreScanDoesNotWaitForEOF(t *testing.T) {
 		pw.Close()
 	})
 
-	st, err := openTable(tableOptions{
-		filename: "<stdin>", delimiter: ',', limits: lim, stdin: pr,
+	st, err := Open(Options{
+		Filename: "<stdin>", Delimiter: ',', Limits: lim, Stdin: pr,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.close() })
+	t.Cleanup(func() { st.Close() })
 
-	resCh := make(chan scanResult, 1)
-	go func() { resCh <- st.scan(1) }()
+	resCh := make(chan ScanResult, 1)
+	go func() { resCh <- st.Scan(1) }()
 
-	var res scanResult
+	var res ScanResult
 	select {
 	case res = <-resCh:
 	case <-time.After(2 * time.Second):
@@ -376,7 +378,7 @@ func TestStoreScanDoesNotWaitForEOF(t *testing.T) {
 	if err := pw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	finalRes := st.scan(1)
+	finalRes := st.Scan(1)
 	if finalRes.Err != nil {
 		t.Fatalf("scan after EOF error: %v", finalRes.Err)
 	}
@@ -400,7 +402,7 @@ func (r *errAfterReader) Read(p []byte) (int, error) {
 }
 
 func TestStoreEmptyHeaderOnlyAndErrors(t *testing.T) {
-	lim := defaultLimits()
+	lim := DefaultLimits()
 
 	t.Run("empty snapshot", func(t *testing.T) {
 		st := mustOpenStore(t, "", false, lim)
@@ -423,53 +425,53 @@ func TestStoreEmptyHeaderOnlyAndErrors(t *testing.T) {
 	})
 
 	t.Run("read error after header and one row", func(t *testing.T) {
-		readLim := defaultLimits()
-		readLim.blockMaxRows = 1
+		readLim := DefaultLimits()
+		readLim.BlockMaxRows = 1
 		src := &errAfterReader{data: "a,b\n1,2\n", err: errors.New("disk read failed")}
-		st, err := openTable(tableOptions{
-			filename: "t.csv", delimiter: ',', limits: readLim, stdin: src,
+		st, err := Open(Options{
+			Filename: "t.csv", Delimiter: ',', Limits: readLim, Stdin: src,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer st.close()
+		defer st.Close()
 
-		res := st.scan(1)
+		res := st.Scan(1)
 		if res.Err != nil {
 			t.Fatalf("first scan error: %v", res.Err)
 		}
 		if res.Done || len(res.Blocks) != 1 || res.Snapshot.Rows != 1 {
 			t.Fatalf("first scan = done:%v blocks:%d snapshot:%+v", res.Done, len(res.Blocks), res.Snapshot)
 		}
-		res2 := st.scan(1)
+		res2 := st.Scan(1)
 		if res2.Err == nil || !strings.Contains(res2.Err.Error(), "disk read failed") {
 			t.Fatalf("second scan Err = %v, want disk read failed", res2.Err)
 		}
 	})
 
 	t.Run("malformed header", func(t *testing.T) {
-		_, err := openTable(tableOptions{
-			filename: "t.csv", delimiter: '"', limits: lim,
-			stdin: strings.NewReader("a,b\n"),
+		_, err := Open(Options{
+			Filename: "t.csv", Delimiter: '"', Limits: lim,
+			Stdin: strings.NewReader("a,b\n"),
 		})
 		if err == nil {
-			t.Fatal("openTable malformed header = nil error, want error")
+			t.Fatal("Open malformed header = nil error, want error")
 		}
 	})
 
 	t.Run("closed store errors and idempotent close", func(t *testing.T) {
 		st := mustOpenStore(t, "a,b\n1,2\n", false, lim)
 		drainStore(t, st, lim)
-		if err := st.close(); err != nil {
+		if err := st.Close(); err != nil {
 			t.Fatalf("first close = %v, want nil", err)
 		}
-		if err := st.close(); err != nil {
+		if err := st.Close(); err != nil {
 			t.Fatalf("second close = %v, want nil", err)
 		}
-		if res := st.scan(1); res.Err == nil {
+		if res := st.Scan(1); res.Err == nil {
 			t.Error("scan after close = nil error, want error")
 		}
-		if _, err := st.loadBlock(0); err == nil {
+		if _, err := st.LoadBlock(0); err == nil {
 			t.Error("loadBlock after close = nil error, want error")
 		}
 	})
@@ -482,12 +484,12 @@ func TestStoreFileSourceSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	lim := defaultLimits()
-	st, err := openTable(tableOptions{file: path, filename: "data.tsv", limits: lim})
+	lim := DefaultLimits()
+	st, err := Open(Options{File: path, Filename: "data.tsv", Limits: lim})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.close()
+	defer st.Close()
 
 	blocks, final := drainStore(t, st, lim)
 	if final.Cols != 2 || final.Rows != 2 {
@@ -505,7 +507,7 @@ func TestStoreFileSourceSnapshot(t *testing.T) {
 		t.Fatalf("rows = %#v, want %#v", got, want)
 	}
 
-	blk, err := st.loadBlock(0)
+	blk, err := st.LoadBlock(0)
 	if err != nil {
 		t.Fatalf("loadBlock(0) before truncate: %v", err)
 	}
@@ -516,7 +518,7 @@ func TestStoreFileSourceSnapshot(t *testing.T) {
 	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.loadBlock(0); err == nil {
+	if _, err := st.LoadBlock(0); err == nil {
 		t.Fatal("loadBlock after truncate = nil error, want error")
 	}
 }

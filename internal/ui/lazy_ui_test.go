@@ -1,4 +1,4 @@
-package main
+package ui
 
 import (
 	"bytes"
@@ -14,7 +14,50 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/siddhesh-agarwal/viewsv/internal/table"
 )
+
+type errAfterReader struct {
+	data string
+	read bool
+	err  error
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if r.read {
+		return 0, r.err
+	}
+	r.read = true
+	return copy(p, r.data), nil
+}
+
+type blockingHits struct {
+	inner   hitList
+	release <-chan struct{}
+}
+
+func (b *blockingHits) wait() { <-b.release }
+
+func (b *blockingHits) Count() int     { b.wait(); return b.inner.Count() }
+func (b *blockingHits) InMemory() bool { b.wait(); return b.inner.InMemory() }
+func (b *blockingHits) FirstFrom(row, col int) (table.Pos, bool, error) {
+	b.wait()
+	return b.inner.FirstFrom(row, col)
+}
+func (b *blockingHits) NextFrom(row, col int) (table.Pos, bool, error) {
+	b.wait()
+	return b.inner.NextFrom(row, col)
+}
+func (b *blockingHits) PrevFrom(row, col int) (table.Pos, bool, error) {
+	b.wait()
+	return b.inner.PrevFrom(row, col)
+}
+func (b *blockingHits) FlagsForRows(startRow, endRow int) (map[table.Pos]struct{}, error) {
+	b.wait()
+	return b.inner.FlagsForRows(startRow, endRow)
+}
+func (b *blockingHits) Close() error { b.wait(); return b.inner.Close() }
 
 func drainCommands(t *testing.T, m *Model, cmd tea.Cmd) {
 	t.Helper()
@@ -73,8 +116,8 @@ func TestLazyModelInitialScreenAndIndexingGate(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		fmt.Fprintf(&b, "r%d,x\n", i)
 	}
-	m := newModelWithLimits("", "t.csv", ',', false, defaultLimits())
-	t.Cleanup(m.close)
+	m := newModelWithLimits("", "t.csv", ',', false, table.DefaultLimits())
+	t.Cleanup(m.Close)
 	m.stdin = strings.NewReader(b.String())
 	m.termW, m.termH = 40, 10
 	cmd := m.Init()
@@ -128,20 +171,20 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		fmt.Fprintf(&b, "r%d,x\n", i)
 	}
-	lim := defaultLimits()
-	lim.blockMaxRows = 1
-	lim.scanBatchRows = 8
-	st, err := openTable(tableOptions{
-		filename: "t.csv", delimiter: ',', limits: lim,
-		stdin: strings.NewReader(b.String()),
+	lim := table.DefaultLimits()
+	lim.BlockMaxRows = 1
+	lim.ScanBatchRows = 8
+	st, err := table.Open(table.Options{
+		Filename: "t.csv", Delimiter: ',', Limits: lim,
+		Stdin: strings.NewReader(b.String()),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var blocks []dataBlock
-	var final tableSnapshot
+	var blocks []table.DataBlock
+	var final table.Snapshot
 	for {
-		res := st.scan(lim.scanBatchRows)
+		res := st.Scan(lim.ScanBatchRows)
 		if res.Err != nil {
 			t.Fatal(res.Err)
 		}
@@ -153,7 +196,7 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 	}
 	maxBlockBytes := 0
 	for _, blk := range blocks {
-		if n := blockDataBytes(blk); n > maxBlockBytes {
+		if n := table.BlockDataBytes(blk); n > maxBlockBytes {
 			maxBlockBytes = n
 		}
 	}
@@ -162,18 +205,18 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 	}
 	// Budget holds eight single-row blocks: the seven initial visible blocks
 	// fit, and loading the seven rows near the end evicts row 0 and friends.
-	lim.cacheBytes = 8 * maxBlockBytes
+	lim.CacheBytes = 8 * maxBlockBytes
 	m := newModelWithLimits("", "t.csv", ',', false, lim)
 	m.store, m.loaded, m.meta = st, true, final
 	m.termW, m.termH = 80, 10
 	m.syncViewport()
-	t.Cleanup(m.close)
+	t.Cleanup(m.Close)
 	for _, blk := range blocks {
 		if blk.Ref.StartRow < m.rowsHeight() {
-			m.cache.add(blk)
+			m.cache.Add(blk)
 		}
 	}
-	if m.cache.lookup(39) != nil {
+	if m.cache.Lookup(39) != nil {
 		t.Fatal("last row unexpectedly cached")
 	}
 
@@ -205,7 +248,7 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 		t.Fatal(bm.err)
 	}
 	_, next := m.Update(msg)
-	if m.cache.lookup(33) == nil {
+	if m.cache.Lookup(33) == nil {
 		t.Fatal("loaded block missing from cache")
 	}
 	if !strings.Contains(ansi.Strip(m.View()), "r33") {
@@ -215,14 +258,14 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 	if m.pendingLoadRow != -1 {
 		t.Fatalf("pendingLoadRow = %d, want -1", m.pendingLoadRow)
 	}
-	if m.cache.lookup(39) == nil {
+	if m.cache.Lookup(39) == nil {
 		t.Fatal("last row block missing from cache")
 	}
 	assertScreen(t, m.View(), 80, 10)
 	if !strings.Contains(ansi.Strip(m.View()), "r39") {
 		t.Fatalf("last row not visible after loading:\n%s", ansi.Strip(m.View()))
 	}
-	if m.cache.lookup(0) != nil {
+	if m.cache.Lookup(0) != nil {
 		t.Fatal("row 0 still cached, expected LRU eviction")
 	}
 
@@ -246,7 +289,7 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 	if m.pendingLoadRow != -1 {
 		t.Fatalf("pendingLoadRow after reload = %d, want -1", m.pendingLoadRow)
 	}
-	if m.cache.lookup(0) == nil {
+	if m.cache.Lookup(0) == nil {
 		t.Fatal("row 0 not reloaded into cache")
 	}
 	assertScreen(t, m.View(), 80, 10)
@@ -256,11 +299,11 @@ func TestLazyModelPendingBlockPlaceholderAndReload(t *testing.T) {
 }
 
 func TestLazyModelVisibleBlocksExceedingCacheTerminate(t *testing.T) {
-	lim := defaultLimits()
-	lim.blockMaxRows = 1
-	lim.cacheBytes = 1
+	lim := table.DefaultLimits()
+	lim.BlockMaxRows = 1
+	lim.CacheBytes = 1
 	m := newLoadedModel(t, "a\nr0\nr1\nr2\nr3\nr4\n", ',', false, 40, 8, lim)
-	m.cache.clear()
+	m.cache.Clear()
 
 	cmd := m.ensureLoadCmd()
 	loads := 0
@@ -299,21 +342,21 @@ func TestLazyModelIgnoresOffscreenBlockResult(t *testing.T) {
 	for row := 0; row < 20; row++ {
 		fmt.Fprintf(&input, "r%d\n", row)
 	}
-	lim := defaultLimits()
-	lim.blockMaxRows = 1
+	lim := table.DefaultLimits()
+	lim.BlockMaxRows = 1
 	m := newLoadedModel(t, input.String(), ',', false, 40, 6, lim)
-	stale, err := m.store.loadBlock(0)
+	stale, err := m.store.LoadBlock(0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.cache.clear()
+	m.cache.Clear()
 	m.moveTo(10, 0)
 	for row := m.topRow; row <= m.row; row++ {
-		block, err := m.store.loadBlock(row)
+		block, err := m.store.LoadBlock(row)
 		if err != nil {
 			t.Fatal(err)
 		}
-		m.cache.add(block)
+		m.cache.Add(block)
 	}
 	m.pendingLoadRow = 0
 
@@ -321,7 +364,7 @@ func TestLazyModelIgnoresOffscreenBlockResult(t *testing.T) {
 	if m.pendingLoadRow != -1 {
 		t.Fatalf("pendingLoadRow = %d, want -1", m.pendingLoadRow)
 	}
-	if block := m.cache.lookup(0); block != nil {
+	if block := m.cache.Lookup(0); block != nil {
 		t.Fatalf("off-screen block was cached: %+v", block.Ref)
 	}
 	if next != nil {
@@ -330,12 +373,12 @@ func TestLazyModelIgnoresOffscreenBlockResult(t *testing.T) {
 }
 
 func TestLazyModelScanStopsAfterLoadError(t *testing.T) {
-	m := newLoadedModel(t, "a\nr0\nr1\n", ',', false, 40, 6, defaultLimits())
+	m := newLoadedModel(t, "a\nr0\nr1\n", ',', false, 40, 6, table.DefaultLimits())
 	before := m.meta
 	m.loadErr = errors.New("block load failed")
 
-	_, cmd := m.Update(scannedMsg{res: scanResult{
-		Snapshot: tableSnapshot{Rows: 999, Indexing: true},
+	_, cmd := m.Update(scannedMsg{res: table.ScanResult{
+		Snapshot: table.Snapshot{Rows: 999, Indexing: true},
 		Done:     false,
 	}})
 	if cmd != nil {
@@ -349,7 +392,7 @@ func TestLazyModelScanStopsAfterLoadError(t *testing.T) {
 func TestLazyModelPopupSurvivesEviction(t *testing.T) {
 	longVal := "start-" + strings.Repeat("middle ", 39) + "ENDMARK"
 	csv := "a,b\nx,\"" + longVal + "\"\n"
-	m := newLoadedModel(t, csv, ',', false, 30, 8, defaultLimits())
+	m := newLoadedModel(t, csv, ',', false, 30, 8, table.DefaultLimits())
 	m.moveTo(0, 1)
 	m.handleKey(keyMsg("enter"))
 	if !m.showCell {
@@ -359,7 +402,7 @@ func TestLazyModelPopupSurvivesEviction(t *testing.T) {
 	if saved != longVal {
 		t.Fatalf("cellValue = %q, want full original", saved)
 	}
-	m.cache.clear()
+	m.cache.Clear()
 	m.handleKey(keyMsg("G"))
 	out := m.View()
 	lines := assertScreen(t, out, 30, 8)
@@ -386,8 +429,8 @@ func TestLazyModelErrorAfterRowsReplacesView(t *testing.T) {
 	for i := 0; i < 128; i++ {
 		fmt.Fprintf(&b, "r%d,x\n", i)
 	}
-	m := newModelWithLimits("", "t.csv", ',', false, defaultLimits())
-	t.Cleanup(m.close)
+	m := newModelWithLimits("", "t.csv", ',', false, table.DefaultLimits())
+	t.Cleanup(m.Close)
 	m.stdin = &errAfterReader{data: b.String(), err: errors.New("disk read failed")}
 	m.termW, m.termH = 40, 10
 	msg := m.Init()()
@@ -432,12 +475,12 @@ func TestLazyModelErrorAfterRowsReplacesView(t *testing.T) {
 }
 
 func TestLazyModelFinalWidthsAndDollarColumn(t *testing.T) {
-	lim := defaultLimits()
-	lim.blockMaxRows = 1
-	lim.scanBatchRows = 1
-	lim.initialScanRows = 1
+	lim := table.DefaultLimits()
+	lim.BlockMaxRows = 1
+	lim.ScanBatchRows = 1
+	lim.InitialScanRows = 1
 	m := newModelWithLimits("", "t.csv", ',', false, lim)
-	t.Cleanup(m.close)
+	t.Cleanup(m.Close)
 	m.stdin = strings.NewReader("a,b\nx,y\nwwwww,z,extra\n")
 	m.termW, m.termH = 50, 10
 	msg := m.Init()()
@@ -483,7 +526,7 @@ func TestLazyModelFinalWidthsAndDollarColumn(t *testing.T) {
 }
 
 func TestLazyModelSearchErrorStaysInStatus(t *testing.T) {
-	m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
+	m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, table.DefaultLimits())
 	m.query = "x"
 	m.searchSeq++
 	m.searchRunning = true
@@ -508,8 +551,8 @@ func TestLazyModelSearchErrorStaysInStatus(t *testing.T) {
 }
 
 func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
-	lim := defaultLimits()
-	lim.hitMemBytes = 16
+	lim := table.DefaultLimits()
+	lim.HitMemBytes = 16
 	csv := "id,name\n1,alpha beta\n2,gamma\n3,beta alpha\n4,BETA\n"
 	m := newLoadedModel(t, csv, ',', false, 60, 12, lim)
 	cmd := runSearch(t, m, "beta")
@@ -521,17 +564,17 @@ func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
 		t.Fatalf("search msg = %T, want searchedMsg", msg)
 	}
 	_, next := m.Update(msg)
-	if m.hits == nil || m.hits.inMemory() || !m.hitsSpilled {
+	if m.hits == nil || m.hits.InMemory() || !m.hitsSpilled {
 		t.Fatal("expected spilled hit list")
 	}
-	if m.hitCount != 3 || m.hits.count() != 3 {
-		t.Fatalf("hit count = %d (cached %d), want 3", m.hits.count(), m.hitCount)
+	if m.hitCount != 3 || m.hits.Count() != 3 {
+		t.Fatalf("hit count = %d (cached %d), want 3", m.hits.Count(), m.hitCount)
 	}
 	if !strings.Contains(m.statusText(), "3 matches") {
 		t.Fatalf("status = %q, want 3 matches", m.statusText())
 	}
 	// Clear the cache so the first match must load and flag its block.
-	m.cache.clear()
+	m.cache.Clear()
 	drainCommands(t, m, next)
 	if m.row != 0 || m.col != 1 {
 		t.Fatalf("cursor after search = (%d,%d), want (0,1)", m.row, m.col)
@@ -539,17 +582,17 @@ func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
 	if m.matchPending {
 		t.Fatal("matchPending still true after first match")
 	}
-	if !m.isMatch(Pos{Row: 0, Col: 1}) {
+	if !m.isMatch(table.Pos{Row: 0, Col: 1}) {
 		t.Fatal("first match not highlighted")
 	}
 
-	m.cache.clear()
+	m.cache.Clear()
 	_, next = m.Update(keyMsg("n"))
 	drainCommands(t, m, next)
 	if m.row != 2 || m.col != 1 {
 		t.Fatalf("after n: cursor = (%d,%d), want (2,1)", m.row, m.col)
 	}
-	if !m.isMatch(Pos{Row: 2, Col: 1}) {
+	if !m.isMatch(table.Pos{Row: 2, Col: 1}) {
 		t.Fatal("next match highlight not loaded")
 	}
 
@@ -574,17 +617,17 @@ func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
 	if m.hits != nil || m.hitCount != 0 || m.hitsSpilled {
 		t.Fatal("old hits metadata not cleared when starting new search")
 	}
-	if _, err := oldHits.flagsForRows(0, 10); err != nil {
+	if _, err := oldHits.FlagsForRows(0, 10); err != nil {
 		t.Fatalf("old hit list closed synchronously on UI goroutine: %v", err)
 	}
-	if m.isMatch(Pos{Row: 0, Col: 1}) {
+	if m.isMatch(table.Pos{Row: 0, Col: 1}) {
 		t.Fatal("old match highlight still present before new result")
 	}
 	if cmd == nil {
 		t.Fatal("new search returned no command")
 	}
 	drainCommands(t, m, cmd)
-	if _, err := oldHits.flagsForRows(0, 10); err == nil {
+	if _, err := oldHits.FlagsForRows(0, 10); err == nil {
 		t.Fatal("old hit list not closed by cleanup command")
 	}
 	if m.hits == nil || m.hitCount != 1 {
@@ -593,18 +636,18 @@ func TestLazyModelSpilledSearchNavigationAndFlags(t *testing.T) {
 	if m.row != 1 || m.col != 1 {
 		t.Fatalf("cursor after new search = (%d,%d), want (1,1)", m.row, m.col)
 	}
-	if !m.isMatch(Pos{Row: 1, Col: 1}) || m.isMatch(Pos{Row: 0, Col: 1}) {
+	if !m.isMatch(table.Pos{Row: 1, Col: 1}) || m.isMatch(table.Pos{Row: 0, Col: 1}) {
 		t.Fatal("highlights not replaced by new search")
 	}
 }
 
 func TestLazyModelSearchErrorHitCleanupOffUI(t *testing.T) {
-	m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
-	hits := newHitList(16)
-	if err := hits.append(Pos{Row: 0, Col: 0}); err != nil {
+	m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, table.DefaultLimits())
+	hits := table.NewHitList(16)
+	if err := hits.Append(table.Pos{Row: 0, Col: 0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := hits.append(Pos{Row: 1, Col: 1}); err != nil {
+	if err := hits.Append(table.Pos{Row: 1, Col: 1}); err != nil {
 		t.Fatal(err)
 	}
 	m.query = "x"
@@ -614,18 +657,18 @@ func TestLazyModelSearchErrorHitCleanupOffUI(t *testing.T) {
 	if cleanup == nil {
 		t.Fatal("search error with hits did not return cleanup command")
 	}
-	if _, err := hits.flagsForRows(0, 10); err != nil {
+	if _, err := hits.FlagsForRows(0, 10); err != nil {
 		t.Fatalf("error hits closed synchronously on UI goroutine: %v", err)
 	}
 	drainCommands(t, m, cleanup)
-	if _, err := hits.flagsForRows(0, 10); err == nil {
+	if _, err := hits.FlagsForRows(0, 10); err == nil {
 		t.Fatal("cleanup command did not close error hits")
 	}
 }
 
 func TestLazyModelMetadataReadableDuringBlockedSpilledLookup(t *testing.T) {
-	lim := defaultLimits()
-	lim.hitMemBytes = 16
+	lim := table.DefaultLimits()
+	lim.HitMemBytes = 16
 	csv := "id,name\n1,alpha beta\n2,gamma\n3,beta alpha\n4,BETA\n"
 	m := newLoadedModel(t, csv, ',', false, 60, 12, lim)
 	cmd := runSearch(t, m, "beta")
@@ -645,18 +688,11 @@ func TestLazyModelMetadataReadableDuringBlockedSpilledLookup(t *testing.T) {
 		t.Fatal("matchPending still true after first match")
 	}
 
-	// Simulate a long ReadAt-backed lookup holding hitList.mu.
-	locked := make(chan struct{})
+	// Simulate a slow spilled lookup by wrapping the hit list so every
+	// operation blocks until released. UI rendering and scheduling must not
+	// call any hit-list method synchronously.
 	release := make(chan struct{})
-	unlocked := make(chan struct{})
-	go func() {
-		m.hits.mu.Lock()
-		close(locked)
-		<-release
-		m.hits.mu.Unlock()
-		close(unlocked)
-	}()
-	<-locked
+	m.hits = &blockingHits{inner: m.hits, release: release}
 
 	type result struct {
 		status   string
@@ -680,11 +716,9 @@ func TestLazyModelMetadataReadableDuringBlockedSpilledLookup(t *testing.T) {
 	case got = <-done:
 	case <-time.After(2 * time.Second):
 		close(release)
-		<-unlocked
-		t.Fatal("View/Update blocked on hitList mutex during spilled lookup")
+		t.Fatal("View/Update blocked on hit list operation during spilled lookup")
 	}
 	close(release)
-	<-unlocked
 
 	if !strings.Contains(got.status, "3 matches") {
 		t.Fatalf("status = %q, want 3 matches", got.status)
@@ -702,17 +736,17 @@ func TestLazyModelMetadataReadableDuringBlockedSpilledLookup(t *testing.T) {
 
 func TestStdinEarlyRowsBeforeEOFThenFinalize(t *testing.T) {
 	pr, pw := io.Pipe()
-	m := newModelWithLimits("", "<stdin>", ',', false, defaultLimits())
+	m := newModelWithLimits("", "<stdin>", ',', false, table.DefaultLimits())
 	m.stdin = pr
 	m.termW, m.termH = 40, 10
 	t.Cleanup(func() {
-		m.close()
+		m.Close()
 		pw.Close()
 	})
 
 	var b strings.Builder
 	b.WriteString("a,b\n")
-	for i := 0; i < defaultLimits().initialScanRows; i++ {
+	for i := 0; i < table.DefaultLimits().InitialScanRows; i++ {
 		fmt.Fprintf(&b, "row%d,x\n", i)
 	}
 	written := make(chan error, 1)
@@ -730,7 +764,7 @@ func TestStdinEarlyRowsBeforeEOFThenFinalize(t *testing.T) {
 	if err := <-written; err != nil {
 		t.Fatalf("write stdin: %v", err)
 	}
-	if !m.meta.Indexing || m.meta.Rows != defaultLimits().initialScanRows {
+	if !m.meta.Indexing || m.meta.Rows != table.DefaultLimits().InitialScanRows {
 		t.Fatalf("early meta = %+v", m.meta)
 	}
 	plain := ansi.Strip(m.View())
@@ -741,7 +775,7 @@ func TestStdinEarlyRowsBeforeEOFThenFinalize(t *testing.T) {
 		t.Fatal(err)
 	}
 	drainCommands(t, m, nextCmd)
-	if m.meta.Indexing || m.meta.Rows != defaultLimits().initialScanRows {
+	if m.meta.Indexing || m.meta.Rows != table.DefaultLimits().InitialScanRows {
 		t.Fatalf("final meta = %+v", m.meta)
 	}
 	plain = ansi.Strip(m.View())
@@ -760,8 +794,8 @@ func TestFileModelReportsProgressAndFinalizes(t *testing.T) {
 	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m := newModel(path, "data.csv", 0, false)
-	t.Cleanup(m.close)
+	m := NewModel(path, "data.csv", 0, false)
+	t.Cleanup(m.Close)
 	m.termW, m.termH = 40, 10
 	msg := m.Init()()
 	opened, ok := msg.(openedMsg)
@@ -789,22 +823,22 @@ func TestFileModelReportsProgressAndFinalizes(t *testing.T) {
 	if !strings.Contains(m.statusText(), "row 1/300") {
 		t.Fatalf("final status = %q, want row 1/300", m.statusText())
 	}
-	m.close()
-	m.close()
-	if res := m.store.scan(1); !errors.Is(res.Err, errTableStoreClosed) {
-		t.Fatalf("scan after close err = %v, want errTableStoreClosed", res.Err)
+	m.Close()
+	m.Close()
+	if res := m.store.Scan(1); !errors.Is(res.Err, table.ErrTableStoreClosed) {
+		t.Fatalf("scan after close err = %v, want table.ErrTableStoreClosed", res.Err)
 	}
-	if _, err := m.store.loadBlock(0); !errors.Is(err, errTableStoreClosed) {
-		t.Fatalf("loadBlock after close err = %v, want errTableStoreClosed", err)
+	if _, err := m.store.LoadBlock(0); !errors.Is(err, table.ErrTableStoreClosed) {
+		t.Fatalf("loadBlock after close err = %v, want table.ErrTableStoreClosed", err)
 	}
-	if _, err := m.store.search(context.Background(), "r1", m.lim.hitMemBytes); !errors.Is(err, errTableStoreClosed) {
-		t.Fatalf("search after close err = %v, want errTableStoreClosed", err)
+	if _, err := m.store.Search(context.Background(), "r1", m.lim.HitMemBytes); !errors.Is(err, table.ErrTableStoreClosed) {
+		t.Fatalf("search after close err = %v, want table.ErrTableStoreClosed", err)
 	}
 }
 
 func TestModelCloseCancelsSearchAndCleansUp(t *testing.T) {
 	t.Run("running search", func(t *testing.T) {
-		m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
+		m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, table.DefaultLimits())
 		cmd := runSearch(t, m, "x")
 		if cmd == nil {
 			t.Fatal("search returned nil command")
@@ -812,7 +846,7 @@ func TestModelCloseCancelsSearchAndCleansUp(t *testing.T) {
 		if !m.searchRunning {
 			t.Fatal("searchRunning not set before close")
 		}
-		m.close()
+		m.Close()
 		if !m.closed {
 			t.Fatal("model not marked closed")
 		}
@@ -822,13 +856,13 @@ func TestModelCloseCancelsSearchAndCleansUp(t *testing.T) {
 		if m.searchRunning {
 			t.Fatal("searchRunning still true after close")
 		}
-		if res := m.store.scan(1); !errors.Is(res.Err, errTableStoreClosed) {
-			t.Fatalf("store scan err = %v, want errTableStoreClosed", res.Err)
+		if res := m.store.Scan(1); !errors.Is(res.Err, table.ErrTableStoreClosed) {
+			t.Fatalf("store scan err = %v, want table.ErrTableStoreClosed", res.Err)
 		}
-		m.close()
+		m.Close()
 	})
 	t.Run("active hits", func(t *testing.T) {
-		m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, defaultLimits())
+		m := newLoadedModel(t, "a,b\nx,y\n", ',', false, 40, 10, table.DefaultLimits())
 		cmd := runSearch(t, m, "x")
 		if cmd == nil {
 			t.Fatal("search returned nil command")
@@ -837,14 +871,14 @@ func TestModelCloseCancelsSearchAndCleansUp(t *testing.T) {
 		if m.hits == nil {
 			t.Fatal("expected active hits before close")
 		}
-		m.close()
+		m.Close()
 		if !m.closed {
 			t.Fatal("model not marked closed")
 		}
 		if m.hits != nil {
 			t.Fatalf("hits = %v, want nil after close", m.hits)
 		}
-		m.close()
+		m.Close()
 	})
 }
 
@@ -854,8 +888,8 @@ func TestStdinSearchAfterEOF(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		fmt.Fprintf(&b, "row%d,x\n", i)
 	}
-	m := newModelWithLimits("", "<stdin>", ',', false, defaultLimits())
-	t.Cleanup(m.close)
+	m := newModelWithLimits("", "<stdin>", ',', false, table.DefaultLimits())
+	t.Cleanup(m.Close)
 	m.stdin = strings.NewReader(b.String())
 	m.termW, m.termH = 40, 10
 	msg := m.Init()()
@@ -871,15 +905,12 @@ func TestStdinSearchAfterEOF(t *testing.T) {
 	if m.meta.Indexing || m.meta.Rows != 300 {
 		t.Fatalf("final meta = %+v, want done with 300 rows", m.meta)
 	}
-	if !m.store.isStdin || !m.store.done {
-		t.Fatalf("store isStdin=%v done=%v, want spooled complete stdin store", m.store.isStdin, m.store.done)
-	}
 	cmd := runSearch(t, m, "row127")
 	if cmd == nil {
 		t.Fatal("search returned nil command")
 	}
 	drainCommands(t, m, cmd)
-	if m.hitCount != 1 || m.hits == nil || m.hits.count() != 1 {
+	if m.hitCount != 1 || m.hits == nil || m.hits.Count() != 1 {
 		t.Fatalf("hit count = %d (hits=%v), want 1", m.hitCount, m.hits)
 	}
 	if m.row != 127 || m.col != 0 {
@@ -888,9 +919,9 @@ func TestStdinSearchAfterEOF(t *testing.T) {
 }
 
 func TestFinishModelClosesResourcesOnErrorExit(t *testing.T) {
-	setup := func(t *testing.T) (*Model, *hitList) {
+	setup := func(t *testing.T) (*Model, *table.HitList) {
 		t.Helper()
-		m := newModelWithLimits("", "t.csv", ',', false, defaultLimits())
+		m := newModelWithLimits("", "t.csv", ',', false, table.DefaultLimits())
 		m.stdin = strings.NewReader("a,b\n1,2\n")
 		msg := m.Init()()
 		opened, ok := msg.(openedMsg)
@@ -898,11 +929,11 @@ func TestFinishModelClosesResourcesOnErrorExit(t *testing.T) {
 			t.Fatalf("Init msg = %#v (ok=%v)", msg, ok)
 		}
 		m.Update(opened)
-		hits := newHitList(16)
-		if err := hits.append(Pos{Row: 0, Col: 0}); err != nil {
+		hits := table.NewHitList(16)
+		if err := hits.Append(table.Pos{Row: 0, Col: 0}); err != nil {
 			t.Fatal(err)
 		}
-		if err := hits.append(Pos{Row: 1, Col: 1}); err != nil {
+		if err := hits.Append(table.Pos{Row: 1, Col: 1}); err != nil {
 			t.Fatal(err)
 		}
 		m.hits = hits
@@ -910,22 +941,22 @@ func TestFinishModelClosesResourcesOnErrorExit(t *testing.T) {
 		m.hitsSpilled = true
 		return m, hits
 	}
-	checkClosed := func(t *testing.T, m *Model, hits *hitList) {
+	checkClosed := func(t *testing.T, m *Model, hits *table.HitList) {
 		t.Helper()
 		if !m.closed {
 			t.Fatal("model not marked closed")
 		}
-		if res := m.store.scan(1); !errors.Is(res.Err, errTableStoreClosed) {
-			t.Fatalf("store scan err = %v, want errTableStoreClosed", res.Err)
+		if res := m.store.Scan(1); !errors.Is(res.Err, table.ErrTableStoreClosed) {
+			t.Fatalf("store scan err = %v, want table.ErrTableStoreClosed", res.Err)
 		}
-		if _, err := hits.flagsForRows(0, 10); err == nil {
+		if _, err := hits.FlagsForRows(0, 10); err == nil {
 			t.Fatal("hit spill file not closed")
 		}
 	}
 	t.Run("program run error", func(t *testing.T) {
 		m, hits := setup(t)
 		var stderr bytes.Buffer
-		code := finishModel(m, m, errors.New("run boom"), &stderr)
+		code := FinishModel(m, m, errors.New("run boom"), &stderr)
 		if code != 1 {
 			t.Fatalf("code = %d, want 1", code)
 		}
@@ -938,7 +969,7 @@ func TestFinishModelClosesResourcesOnErrorExit(t *testing.T) {
 		m, hits := setup(t)
 		m.loadErr = errors.New("scan boom")
 		var stderr bytes.Buffer
-		code := finishModel(m, m, nil, &stderr)
+		code := FinishModel(m, m, nil, &stderr)
 		if code != 1 {
 			t.Fatalf("code = %d, want 1", code)
 		}
@@ -950,7 +981,7 @@ func TestFinishModelClosesResourcesOnErrorExit(t *testing.T) {
 	t.Run("clean exit", func(t *testing.T) {
 		m, hits := setup(t)
 		var stderr bytes.Buffer
-		code := finishModel(m, m, nil, &stderr)
+		code := FinishModel(m, m, nil, &stderr)
 		if code != 0 {
 			t.Fatalf("code = %d, want 0", code)
 		}
