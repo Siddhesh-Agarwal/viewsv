@@ -51,39 +51,19 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
-          binary="viewsv"
+          name="viewsv_${VERSION}_${GOOS}_${GOARCH}"
           if [ "$GOOS" = "windows" ]; then
-            binary="viewsv.exe"
+            name="${name}.exe"
           fi
           mkdir -p dist
           go build -trimpath \
             -ldflags "-s -w -X main.version=${VERSION}" \
-            -o "dist/${binary}" .
-      - name: Package
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: |
-          name="viewsv_${VERSION}_${GOOS}_${GOARCH}"
-          binary="viewsv"
-          if [ "$GOOS" = "windows" ]; then
-            binary="viewsv.exe"
-          fi
-          mkdir -p "package/${name}"
-          cp "dist/${binary}" "package/${name}/"
-          cp README.md LICENSE "package/${name}/"
-          if [ "$GOOS" = "windows" ]; then
-            (cd package && zip -qr "../${name}.zip" "${name}")
-          else
-            tar -C package -czf "${name}.tar.gz" "${name}"
-          fi
+            -o "dist/${name}" .
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: viewsv-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: |
-            viewsv_*.tar.gz
-            viewsv_*.zip
+          path: dist/*
           if-no-files-found: error
 
   release:
