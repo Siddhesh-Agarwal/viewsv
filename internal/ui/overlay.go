@@ -24,6 +24,7 @@ var helpEntries = []string{
 	"Enter        full cell value",
 	"y / yy       copy cell / row",
 	"/ / $/       search all cells / column",
+	"Ctrl+R       toggle regex search",
 	"n / N        next / previous match",
 	"Esc          clear search / close overlay",
 	"?            help",

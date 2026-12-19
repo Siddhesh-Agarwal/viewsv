@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -55,20 +56,42 @@ func searchGrid(g *Grid, query string) []Pos {
 // search streams the backing file and returns all data cells matching query.
 // The store must not be closed and its scan must have reached EOF.
 func (s *Store) Search(ctx context.Context, query string, memLimit int) (*HitList, error) {
-	return s.search(ctx, query, -1, memLimit)
+	return s.search(ctx, query, -1, false, memLimit)
+}
+
+// SearchRegex is like Search but treats query as a regular expression.
+func (s *Store) SearchRegex(ctx context.Context, query string, memLimit int) (*HitList, error) {
+	return s.search(ctx, query, -1, true, memLimit)
 }
 
 // SearchColumn is like Search but only examines data cells in column col.
 func (s *Store) SearchColumn(ctx context.Context, query string, col, memLimit int) (*HitList, error) {
-	return s.search(ctx, query, col, memLimit)
+	return s.search(ctx, query, col, false, memLimit)
 }
 
-func (s *Store) search(ctx context.Context, query string, col, memLimit int) (*HitList, error) {
+// SearchColumnRegex is like SearchColumn but treats query as a regular expression.
+func (s *Store) SearchColumnRegex(ctx context.Context, query string, col, memLimit int) (*HitList, error) {
+	return s.search(ctx, query, col, true, memLimit)
+}
+
+func (s *Store) search(ctx context.Context, query string, col int, regex bool, memLimit int) (*HitList, error) {
 	if query == "" {
 		return NewHitList(memLimit), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	var match func(string) bool
+	if regex {
+		re, err := regexp.Compile(query)
+		if err != nil {
+			return nil, fmt.Errorf("invalid regex: %w", err)
+		}
+		match = re.MatchString
+	} else {
+		sensitive := isCaseSensitiveQuery(query)
+		match = func(value string) bool { return cellMatches(value, query, sensitive) }
 	}
 
 	s.mu.Lock()
@@ -113,7 +136,6 @@ func (s *Store) search(ctx context.Context, query string, col, memLimit int) (*H
 		}
 	}
 
-	sensitive := isCaseSensitiveQuery(query)
 	row := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -136,7 +158,7 @@ func (s *Store) search(ctx context.Context, query string, col, memLimit int) (*H
 			if col >= 0 && c != col {
 				continue
 			}
-			if cellMatches(value, query, sensitive) {
+			if match(value) {
 				if err := hits.Append(Pos{Row: row, Col: c}); err != nil {
 					hits.Close()
 					return nil, err

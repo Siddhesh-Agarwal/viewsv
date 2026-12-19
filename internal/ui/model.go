@@ -101,15 +101,20 @@ type searchedMsg struct {
 	err   error
 }
 
-func searchCmd(ctx context.Context, seq int, store *table.Store, query string, col, memLimit int) tea.Cmd {
+func searchCmd(ctx context.Context, seq int, store *table.Store, query string, col int, regex bool, memLimit int) tea.Cmd {
 	return func() tea.Msg {
 		var (
 			hits *table.HitList
 			err  error
 		)
-		if col >= 0 {
+		switch {
+		case regex && col >= 0:
+			hits, err = store.SearchColumnRegex(ctx, query, col, memLimit)
+		case regex:
+			hits, err = store.SearchRegex(ctx, query, memLimit)
+		case col >= 0:
 			hits, err = store.SearchColumn(ctx, query, col, memLimit)
-		} else {
+		default:
 			hits, err = store.Search(ctx, query, memLimit)
 		}
 		var hl hitList
@@ -246,7 +251,9 @@ type Model struct {
 	gotoCol           bool // goto prompt is "$" instead of ":"
 	query             string
 	queryCol          int  // scope of active search; -1 means all columns
+	queryRegex        bool // mode of active search
 	inputCol          int  // scope of search being typed; -1 means all columns
+	regexMode         bool // sticky search mode toggled by ctrl+r
 	searchRunning     bool // async scan in flight
 	searchSeq         int  // invalidates stale results
 	searchCancel      context.CancelFunc
@@ -775,6 +782,23 @@ func (m *Model) resetInput() {
 	m.inputCol = -1
 }
 
+func (m *Model) updateSearchPrompt() {
+	switch {
+	case m.inputCol >= 0 && m.regexMode:
+		m.input.Prompt = "re$/"
+		m.input.Placeholder = fmt.Sprintf("regex col %d", m.inputCol+1)
+	case m.inputCol >= 0:
+		m.input.Prompt = "$/"
+		m.input.Placeholder = fmt.Sprintf("search col %d", m.inputCol+1)
+	case m.regexMode:
+		m.input.Prompt = "re/"
+		m.input.Placeholder = "regex"
+	default:
+		m.input.Prompt = "/"
+		m.input.Placeholder = "search"
+	}
+}
+
 func (m *Model) startSearch() tea.Cmd {
 	return m.startSearchInColumn(-1)
 }
@@ -791,13 +815,7 @@ func (m *Model) startSearchInColumn(col int) tea.Cmd {
 	m.gotoing = false
 	m.gotoCol = false
 	m.inputCol = col
-	if col >= 0 {
-		m.input.Prompt = "$/"
-		m.input.Placeholder = fmt.Sprintf("search col %d", col+1)
-	} else {
-		m.input.Prompt = "/"
-		m.input.Placeholder = "search"
-	}
+	m.updateSearchPrompt()
 	m.input.Reset()
 	w, _ := m.size()
 	m.input.Width = max(1, w-4)
@@ -939,6 +957,7 @@ func (m *Model) clearSearch() tea.Cmd {
 	old := m.cancelSearch()
 	m.query = ""
 	m.queryCol = -1
+	m.queryRegex = false
 	m.searchRunning = false
 	m.searchSeq++
 	return cleanupHitsCmd(old)
@@ -947,6 +966,7 @@ func (m *Model) clearSearch() tea.Cmd {
 func (m *Model) submitSearch() tea.Cmd {
 	query := m.input.Value()
 	scope := m.inputCol
+	regex := m.regexMode
 	m.searching = false
 	m.resetInput()
 	if query == "" {
@@ -955,6 +975,7 @@ func (m *Model) submitSearch() tea.Cmd {
 	old := m.cancelSearch()
 	m.query = query
 	m.queryCol = scope
+	m.queryRegex = regex
 	m.searchSeq++
 	if m.store == nil || m.closed {
 		m.searchRunning = false
@@ -963,7 +984,7 @@ func (m *Model) submitSearch() tea.Cmd {
 	m.searchRunning = true
 	ctx, cancel := context.WithCancel(context.Background())
 	m.searchCancel = cancel
-	return cleanupAndSearchCmd(old, searchCmd(ctx, m.searchSeq, m.store, query, scope, m.lim.HitMemBytes))
+	return cleanupAndSearchCmd(old, searchCmd(ctx, m.searchSeq, m.store, query, scope, regex, m.lim.HitMemBytes))
 }
 
 func (m *Model) matchStep(kind matchKind) tea.Cmd {
@@ -1001,6 +1022,11 @@ func (m *Model) matchStep(kind matchKind) tea.Cmd {
 }
 
 func (m *Model) handleSearchInput(k tea.KeyMsg) tea.Cmd {
+	if k.Type == tea.KeyCtrlR {
+		m.regexMode = !m.regexMode
+		m.updateSearchPrompt()
+		return nil
+	}
 	switch k.Type {
 	case tea.KeyEnter:
 		return m.submitSearch()

@@ -287,9 +287,13 @@ func (m *Model) statusText() string {
 		parts = append(parts, "loading…")
 	}
 	if m.query != "" {
-		label := "/"
+		prefix := "/"
+		if m.queryRegex {
+			prefix = "re/"
+		}
+		label := prefix
 		if m.queryCol >= 0 {
-			label = fmt.Sprintf("search col %d: /", m.queryCol+1)
+			label = fmt.Sprintf("search col %d: %s", m.queryCol+1, prefix)
 		}
 		switch {
 		case m.searchErr != "":
