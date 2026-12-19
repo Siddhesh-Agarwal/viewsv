@@ -15,7 +15,8 @@ import (
 	"github.com/siddhesh-agarwal/viewsv/internal/ui"
 )
 
-const version = "0.1.0"
+// version is overridden at release build time via -ldflags.
+var version = "0.1.0"
 
 const usageText = `viewsv — read-only interactive CSV/TSV viewer
 
