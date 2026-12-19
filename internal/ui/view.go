@@ -287,17 +287,21 @@ func (m *Model) statusText() string {
 		parts = append(parts, "loading…")
 	}
 	if m.query != "" {
+		label := "/"
+		if m.queryCol >= 0 {
+			label = fmt.Sprintf("search col %d: /", m.queryCol+1)
+		}
 		switch {
 		case m.searchErr != "":
-			parts = append(parts, fmt.Sprintf("/%s  search failed: %s", text.Sanitize(m.query), text.Sanitize(m.searchErr)))
+			parts = append(parts, fmt.Sprintf("%s%s  search failed: %s", label, text.Sanitize(m.query), text.Sanitize(m.searchErr)))
 		case m.searchRunning:
-			parts = append(parts, "/"+text.Sanitize(m.query)+"  searching…")
+			parts = append(parts, label+text.Sanitize(m.query)+"  searching…")
 		default:
 			n := 0
 			if m.hits != nil {
 				n = m.hitCount
 			}
-			parts = append(parts, fmt.Sprintf("/%s  %s", text.Sanitize(m.query), matchCountText(n)))
+			parts = append(parts, fmt.Sprintf("%s%s  %s", label, text.Sanitize(m.query), matchCountText(n)))
 		}
 	}
 	if m.notice != "" {

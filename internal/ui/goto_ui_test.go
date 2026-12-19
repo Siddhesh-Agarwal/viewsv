@@ -152,4 +152,8 @@ func TestGotoBlockedWhileIndexing(t *testing.T) {
 	if !m.input.Focused() {
 		t.Error("column goto blocked during indexing")
 	}
+	m.handleKey(keyMsg("/"))
+	if m.searching {
+		t.Error("column search opened during indexing")
+	}
 }

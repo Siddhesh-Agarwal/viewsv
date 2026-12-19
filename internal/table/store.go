@@ -459,6 +459,10 @@ func (s *Store) Scan(maxRows int) ScanResult {
 	return ScanResult{Blocks: blocks, Snapshot: s.snapshotProvisionalLocked(), Done: false}
 }
 
+func (s *Store) Delimiter() rune {
+	return s.delim
+}
+
 func (s *Store) LoadBlock(row int) (DataBlock, error) {
 	s.mu.Lock()
 	if s.closed {

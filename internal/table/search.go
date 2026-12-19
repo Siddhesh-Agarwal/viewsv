@@ -55,6 +55,15 @@ func searchGrid(g *Grid, query string) []Pos {
 // search streams the backing file and returns all data cells matching query.
 // The store must not be closed and its scan must have reached EOF.
 func (s *Store) Search(ctx context.Context, query string, memLimit int) (*HitList, error) {
+	return s.search(ctx, query, -1, memLimit)
+}
+
+// SearchColumn is like Search but only examines data cells in column col.
+func (s *Store) SearchColumn(ctx context.Context, query string, col, memLimit int) (*HitList, error) {
+	return s.search(ctx, query, col, memLimit)
+}
+
+func (s *Store) search(ctx context.Context, query string, col, memLimit int) (*HitList, error) {
 	if query == "" {
 		return NewHitList(memLimit), nil
 	}
@@ -124,6 +133,9 @@ func (s *Store) Search(ctx context.Context, query string, memLimit int) (*HitLis
 			return nil, s.wrapScanError(err)
 		}
 		for c, value := range rec {
+			if col >= 0 && c != col {
+				continue
+			}
 			if cellMatches(value, query, sensitive) {
 				if err := hits.Append(Pos{Row: row, Col: c}); err != nil {
 					hits.Close()

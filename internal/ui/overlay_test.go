@@ -139,7 +139,7 @@ func TestHelpOverlay(t *testing.T) {
 		t.Fatal("? did not open help")
 	}
 	plain := ansi.Strip(m.View())
-	for _, want := range []string{"viewsv", "move up / down", "search all cells", ":N", "$M", "copy current cell", "quit", "close"} {
+	for _, want := range []string{"viewsv", "move up / down", "search all cells", "$/", ":N", "$M", "yy", "copy cell / row", "quit", "close"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("help missing %q:\n%s", want, plain)
 		}

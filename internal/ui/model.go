@@ -2,12 +2,14 @@ package ui
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -30,13 +32,26 @@ type hitList interface {
 }
 
 type copiedMsg struct {
-	err error
+	success string
+	err     error
 }
 
-func copyCellCmd(value string, write func(string) error) tea.Cmd {
+func copyTextCmd(value, success string, write func(string) error) tea.Cmd {
 	return func() tea.Msg {
-		return copiedMsg{err: write(value)}
+		return copiedMsg{success: success, err: write(value)}
 	}
+}
+
+type yankTimeoutMsg struct {
+	seq int
+}
+
+const yankWindow = 400 * time.Millisecond
+
+func yankTimeoutCmd(seq int) tea.Cmd {
+	return tea.Tick(yankWindow, func(time.Time) tea.Msg {
+		return yankTimeoutMsg{seq: seq}
+	})
 }
 
 type openedMsg struct {
@@ -86,9 +101,17 @@ type searchedMsg struct {
 	err   error
 }
 
-func searchCmd(ctx context.Context, seq int, store *table.Store, query string, memLimit int) tea.Cmd {
+func searchCmd(ctx context.Context, seq int, store *table.Store, query string, col, memLimit int) tea.Cmd {
 	return func() tea.Msg {
-		hits, err := store.Search(ctx, query, memLimit)
+		var (
+			hits *table.HitList
+			err  error
+		)
+		if col >= 0 {
+			hits, err = store.SearchColumn(ctx, query, col, memLimit)
+		} else {
+			hits, err = store.Search(ctx, query, memLimit)
+		}
 		var hl hitList
 		if hits != nil {
 			hl = hits
@@ -222,6 +245,8 @@ type Model struct {
 	gotoing           bool // user is typing a goto command
 	gotoCol           bool // goto prompt is "$" instead of ":"
 	query             string
+	queryCol          int  // scope of active search; -1 means all columns
+	inputCol          int  // scope of search being typed; -1 means all columns
 	searchRunning     bool // async scan in flight
 	searchSeq         int  // invalidates stale results
 	searchCancel      context.CancelFunc
@@ -242,6 +267,8 @@ type Model struct {
 	// Copy feedback.
 	writeClipboard func(string) error
 	notice         string
+	yankPending    bool
+	yankSeq        int
 }
 
 func NewModel(file, filename string, delimiter rune, noHeader bool) *Model {
@@ -264,6 +291,8 @@ func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, li
 		cache:             table.NewBlockCache(lim.CacheBytes),
 		pendingLoadRow:    -1,
 		pendingFlagsStart: -1,
+		queryCol:          -1,
+		inputCol:          -1,
 		input:             ti,
 		writeClipboard:    clipboard.WriteAll,
 	}
@@ -489,9 +518,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.notice = "copy failed: " + msg.err.Error()
 		} else {
-			m.notice = "copied"
+			m.notice = msg.success
 		}
 		return m, nil
+
+	case yankTimeoutMsg:
+		if !m.yankPending || msg.seq != m.yankSeq {
+			return m, nil
+		}
+		m.yankPending = false
+		m.yankSeq++
+		cmd := m.copyCurrentCell()
+		if cmd == nil {
+			m.notice = ""
+		}
+		return m, cmd
 
 	case tea.KeyMsg:
 		cmd := m.handleKey(msg)
@@ -555,24 +596,33 @@ func (m *Model) ensureFlagsCmd() tea.Cmd {
 	return nil
 }
 
-// cellAt returns the cell value and whether its row block is currently loaded.
-// A loaded row with fewer fields returns the empty string and true.
-func (m *Model) cellAt(row, col int) (string, bool) {
+// rowAt returns the raw record for row and whether its block is loaded.
+func (m *Model) rowAt(row int) ([]string, bool) {
 	if m.cache == nil {
-		return "", false
+		return nil, false
 	}
 	cb := m.cache.Lookup(row)
 	if cb == nil {
-		return "", false
+		return nil, false
 	}
 	r := row - cb.Ref.StartRow
 	if r < 0 || r >= len(cb.Rows) {
+		return nil, false
+	}
+	return cb.Rows[r], true
+}
+
+// cellAt returns the cell value and whether its row block is currently loaded.
+// A loaded row with fewer fields returns the empty string and true.
+func (m *Model) cellAt(row, col int) (string, bool) {
+	record, ok := m.rowAt(row)
+	if !ok {
 		return "", false
 	}
-	if col < 0 || col >= len(cb.Rows[r]) {
+	if col < 0 || col >= len(record) {
 		return "", true
 	}
-	return cb.Rows[r][col], true
+	return record[col], true
 }
 
 // isMatch reports whether pos is highlighted under the current search.
@@ -722,16 +772,32 @@ func (m *Model) resetInput() {
 	m.input.Reset()
 	m.input.Prompt = "/"
 	m.input.Placeholder = "search"
+	m.inputCol = -1
 }
 
 func (m *Model) startSearch() tea.Cmd {
+	return m.startSearchInColumn(-1)
+}
+
+func (m *Model) startColumnSearch(col int) tea.Cmd {
+	return m.startSearchInColumn(col)
+}
+
+func (m *Model) startSearchInColumn(col int) tea.Cmd {
 	if m.meta.Indexing || m.store == nil {
 		return nil
 	}
 	m.searching = true
 	m.gotoing = false
-	m.input.Prompt = "/"
-	m.input.Placeholder = "search"
+	m.gotoCol = false
+	m.inputCol = col
+	if col >= 0 {
+		m.input.Prompt = "$/"
+		m.input.Placeholder = fmt.Sprintf("search col %d", col+1)
+	} else {
+		m.input.Prompt = "/"
+		m.input.Placeholder = "search"
+	}
 	m.input.Reset()
 	w, _ := m.size()
 	m.input.Width = max(1, w-4)
@@ -837,6 +903,9 @@ func (m *Model) submitGoto() tea.Cmd {
 }
 
 func (m *Model) handleGotoInput(k tea.KeyMsg) tea.Cmd {
+	if k.Type == tea.KeyRunes && len(k.Runes) == 1 && k.Runes[0] == '/' && m.gotoCol && m.input.Value() == "" {
+		return m.startColumnSearch(m.col)
+	}
 	switch k.Type {
 	case tea.KeyEnter:
 		return m.submitGoto()
@@ -869,6 +938,7 @@ func (m *Model) handleGotoInput(k tea.KeyMsg) tea.Cmd {
 func (m *Model) clearSearch() tea.Cmd {
 	old := m.cancelSearch()
 	m.query = ""
+	m.queryCol = -1
 	m.searchRunning = false
 	m.searchSeq++
 	return cleanupHitsCmd(old)
@@ -876,6 +946,7 @@ func (m *Model) clearSearch() tea.Cmd {
 
 func (m *Model) submitSearch() tea.Cmd {
 	query := m.input.Value()
+	scope := m.inputCol
 	m.searching = false
 	m.resetInput()
 	if query == "" {
@@ -883,6 +954,7 @@ func (m *Model) submitSearch() tea.Cmd {
 	}
 	old := m.cancelSearch()
 	m.query = query
+	m.queryCol = scope
 	m.searchSeq++
 	if m.store == nil || m.closed {
 		m.searchRunning = false
@@ -891,7 +963,7 @@ func (m *Model) submitSearch() tea.Cmd {
 	m.searchRunning = true
 	ctx, cancel := context.WithCancel(context.Background())
 	m.searchCancel = cancel
-	return cleanupAndSearchCmd(old, searchCmd(ctx, m.searchSeq, m.store, query, m.lim.HitMemBytes))
+	return cleanupAndSearchCmd(old, searchCmd(ctx, m.searchSeq, m.store, query, scope, m.lim.HitMemBytes))
 }
 
 func (m *Model) matchStep(kind matchKind) tea.Cmd {
@@ -950,7 +1022,53 @@ func (m *Model) copyCurrentCell() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	return copyCellCmd(value, m.writeClipboard)
+	return copyTextCmd(value, "copied", m.writeClipboard)
+}
+
+func (m *Model) copyCurrentRow() tea.Cmd {
+	if m.meta.Rows == 0 || m.meta.Cols == 0 || m.store == nil || m.writeClipboard == nil {
+		return nil
+	}
+	record, ok := m.rowAt(m.row)
+	if !ok {
+		return nil
+	}
+	value, err := formatRow(record, m.meta.Cols, m.store.Delimiter())
+	if err != nil {
+		return func() tea.Msg {
+			return copiedMsg{success: "copied row", err: err}
+		}
+	}
+	return copyTextCmd(value, "copied row", m.writeClipboard)
+}
+
+func formatRow(record []string, cols int, delim rune) (string, error) {
+	cells := make([]string, max(len(record), cols))
+	copy(cells, record)
+	var b strings.Builder
+	w := csv.NewWriter(&b)
+	w.Comma = delim
+	if err := w.Write(cells); err != nil {
+		return "", err
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+func (m *Model) startYank() tea.Cmd {
+	if m.meta.Rows == 0 || m.meta.Cols == 0 || m.store == nil {
+		return nil
+	}
+	if _, ok := m.cellAt(m.row, m.col); !ok {
+		return nil
+	}
+	m.yankPending = true
+	m.yankSeq++
+	m.notice = "y…"
+	return yankTimeoutCmd(m.yankSeq)
 }
 
 func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
@@ -959,6 +1077,15 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 		return tea.Quit
 	}
 	m.notice = ""
+	yankSecond := false
+	if m.yankPending {
+		m.yankPending = false
+		m.yankSeq++
+		yankSecond = key == "y"
+	}
+	if yankSecond {
+		return m.copyCurrentRow()
+	}
 	if m.loadErr != nil {
 		if key == "q" || key == "esc" {
 			return tea.Quit
@@ -1031,7 +1158,7 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 	case "enter":
 		m.openCellPopup()
 	case "y":
-		return m.copyCurrentCell()
+		return m.startYank()
 	case "/":
 		return m.startSearch()
 	case ":":
