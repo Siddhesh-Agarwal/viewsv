@@ -136,8 +136,6 @@ func TestNavigationKeys(t *testing.T) {
 		{"h", 0, 0, 2, 1},
 		{"left", 0, 0, 1, 1},
 		{"left", 0, 0, 0, 0},
-		{"$", 0, 0, 7, 5},
-		{"0", 0, 0, 0, 0},
 	}
 	for i, st := range steps {
 		m.handleKey(keyMsg(st.key))
@@ -145,6 +143,14 @@ func TestNavigationKeys(t *testing.T) {
 			t.Fatalf("step %d key %q: row=%d topRow=%d col=%d leftCol=%d, want row=%d topRow=%d col=%d leftCol=%d",
 				i, st.key, m.row, m.topRow, m.col, m.leftCol, st.wantRow, st.wantTopRow, st.wantCol, st.wantLeftCol)
 		}
+	}
+	submitGoto(t, m, "$", "")
+	if m.col != 7 || m.leftCol != 5 {
+		t.Errorf("goto last column: col=%d leftCol=%d, want 7,5", m.col, m.leftCol)
+	}
+	m.handleKey(keyMsg("0"))
+	if m.col != 0 || m.leftCol != 0 {
+		t.Errorf("0: col=%d leftCol=%d, want 0,0", m.col, m.leftCol)
 	}
 }
 

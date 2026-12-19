@@ -300,6 +300,9 @@ func (m *Model) statusText() string {
 			parts = append(parts, fmt.Sprintf("/%s  %s", text.Sanitize(m.query), matchCountText(n)))
 		}
 	}
+	if m.notice != "" {
+		parts = append(parts, text.Sanitize(m.notice))
+	}
 	return " " + strings.Join(parts, "  ·  ") + " "
 }
 
@@ -315,9 +318,9 @@ func (m *Model) statusLine(w int) string {
 	return styleStatus.Render(line)
 }
 
-// bottomLine renders the status bar, or the search input while typing.
+// bottomLine renders the status bar, or the search/goto input while typing.
 func (m *Model) bottomLine(w int) string {
-	if m.searching {
+	if m.searching || m.gotoing {
 		return padLineToWidth(m.input.View(), w)
 	}
 	return m.statusLine(w)

@@ -498,7 +498,7 @@ func TestLazyModelFinalWidthsAndDollarColumn(t *testing.T) {
 	if !m.meta.Indexing {
 		t.Fatal("expected indexing to be in progress")
 	}
-	m.handleKey(keyMsg("$"))
+	submitGoto(t, m, "$", "")
 	if m.col != 1 {
 		t.Fatalf("$ during indexing col = %d, want 1", m.col)
 	}
@@ -515,7 +515,7 @@ func TestLazyModelFinalWidthsAndDollarColumn(t *testing.T) {
 	if len(m.meta.Widths) != 3 || m.meta.Widths[0] != 5 {
 		t.Fatalf("final widths = %v, want first width 5", m.meta.Widths)
 	}
-	m.handleKey(keyMsg("$"))
+	submitGoto(t, m, "$", "")
 	if m.col != 2 {
 		t.Fatalf("$ after indexing col = %d, want 2", m.col)
 	}

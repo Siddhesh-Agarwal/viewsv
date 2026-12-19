@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/atotto/clipboard"
 
 	"github.com/siddhesh-agarwal/viewsv/internal/table"
 )
@@ -23,6 +27,16 @@ type hitList interface {
 	PrevFrom(row, col int) (table.Pos, bool, error)
 	FlagsForRows(startRow, endRow int) (map[table.Pos]struct{}, error)
 	Close() error
+}
+
+type copiedMsg struct {
+	err error
+}
+
+func copyCellCmd(value string, write func(string) error) tea.Cmd {
+	return func() tea.Msg {
+		return copiedMsg{err: write(value)}
+	}
 }
 
 type openedMsg struct {
@@ -202,9 +216,11 @@ type Model struct {
 	topRow   int
 	leftCol  int
 
-	// Search.
+	// Search and goto input.
 	input             textinput.Model
 	searching         bool // user is typing a query
+	gotoing           bool // user is typing a goto command
+	gotoCol           bool // goto prompt is "$" instead of ":"
 	query             string
 	searchRunning     bool // async scan in flight
 	searchSeq         int  // invalidates stale results
@@ -222,6 +238,10 @@ type Model struct {
 	showCell   bool
 	cellScroll int
 	cellValue  string
+
+	// Copy feedback.
+	writeClipboard func(string) error
+	notice         string
 }
 
 func NewModel(file, filename string, delimiter rune, noHeader bool) *Model {
@@ -245,6 +265,7 @@ func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, li
 		pendingLoadRow:    -1,
 		pendingFlagsStart: -1,
 		input:             ti,
+		writeClipboard:    clipboard.WriteAll,
 	}
 }
 
@@ -314,7 +335,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.termW, m.termH = msg.Width, msg.Height
-		if m.searching {
+		if m.searching || m.gotoing {
 			m.input.Width = max(1, msg.Width-4)
 		}
 		if m.showCell {
@@ -435,7 +456,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.cache.SetFlags(start, m.searchSeq, flags)
 			}
-			if m.searchErr == "" && !m.showCell && !m.showHelp && !m.searching {
+			if m.searchErr == "" && !m.showCell && !m.showHelp && !m.searching && !m.gotoing {
 				if pos, ok, err := m.hits.FirstFrom(m.row, m.col); err != nil {
 					m.searchErr = err.Error()
 				} else if ok {
@@ -459,10 +480,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.matchPending = false
 		if msg.err != nil {
 			m.searchErr = msg.err.Error()
-		} else if msg.ok && (msg.kind != matchFirst || (!m.showCell && !m.showHelp && !m.searching)) {
+		} else if msg.ok && (msg.kind != matchFirst || (!m.showCell && !m.showHelp && !m.searching && !m.gotoing)) {
 			m.moveTo(msg.pos.Row, msg.pos.Col)
 		}
 		return m, batch(m.ensureLoadCmd(), m.ensureFlagsCmd())
+
+	case copiedMsg:
+		if msg.err != nil {
+			m.notice = "copy failed: " + msg.err.Error()
+		} else {
+			m.notice = "copied"
+		}
+		return m, nil
 
 	case tea.KeyMsg:
 		cmd := m.handleKey(msg)
@@ -688,15 +717,153 @@ func (m *Model) cancelSearch() hitList {
 	return old
 }
 
+func (m *Model) resetInput() {
+	m.input.Blur()
+	m.input.Reset()
+	m.input.Prompt = "/"
+	m.input.Placeholder = "search"
+}
+
 func (m *Model) startSearch() tea.Cmd {
 	if m.meta.Indexing || m.store == nil {
 		return nil
 	}
 	m.searching = true
+	m.gotoing = false
+	m.input.Prompt = "/"
+	m.input.Placeholder = "search"
 	m.input.Reset()
 	w, _ := m.size()
 	m.input.Width = max(1, w-4)
 	return m.input.Focus()
+}
+
+func (m *Model) startGoto(colOnly bool) tea.Cmd {
+	if m.store == nil {
+		return nil
+	}
+	if colOnly {
+		if m.meta.Cols == 0 {
+			return nil
+		}
+	} else if m.meta.Indexing || m.meta.Rows == 0 {
+		return nil
+	}
+	m.gotoing = true
+	m.gotoCol = colOnly
+	if colOnly {
+		m.input.Prompt = "$"
+		m.input.Placeholder = "column"
+	} else {
+		m.input.Prompt = ":"
+		m.input.Placeholder = "row or row$col"
+	}
+	m.input.Reset()
+	w, _ := m.size()
+	m.input.Width = max(1, w-4)
+	return m.input.Focus()
+}
+
+func (m *Model) cancelGoto() {
+	m.gotoing = false
+	m.gotoCol = false
+	m.resetInput()
+}
+
+func parseGotoNumber(value string, last int) (int, bool) {
+	if value == "" {
+		return last, true
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, false
+	}
+	return n - 1, true
+}
+
+func parseGotoValue(value string, colOnly bool, cols int) (row, col int, hasRow, hasCol, ok bool) {
+	if colOnly {
+		col, ok = parseGotoNumber(value, cols-1)
+		if !ok {
+			return 0, 0, false, false, false
+		}
+		return 0, col, false, true, true
+	}
+	rowPart, colPart, hasSep := strings.Cut(value, "$")
+	if rowPart != "" {
+		n, err := strconv.Atoi(rowPart)
+		if err != nil {
+			return 0, 0, false, false, false
+		}
+		row, hasRow = n-1, true
+	}
+	if hasSep {
+		hasCol = true
+		if colPart == "" {
+			col = cols - 1
+		} else {
+			n, err := strconv.Atoi(colPart)
+			if err != nil {
+				return 0, 0, false, false, false
+			}
+			col = n - 1
+		}
+	}
+	if !hasRow && !hasCol {
+		return 0, 0, false, false, false
+	}
+	return row, col, hasRow, hasCol, true
+}
+
+func (m *Model) submitGoto() tea.Cmd {
+	value := m.input.Value()
+	colOnly := m.gotoCol
+	m.gotoing = false
+	m.gotoCol = false
+	m.resetInput()
+	row, col, hasRow, hasCol, ok := parseGotoValue(value, colOnly, m.meta.Cols)
+	if !ok {
+		return nil
+	}
+	targetRow, targetCol := m.row, m.col
+	if hasRow {
+		targetRow = row
+	}
+	if hasCol {
+		targetCol = col
+	}
+	m.moveTo(targetRow, targetCol)
+	return nil
+}
+
+func (m *Model) handleGotoInput(k tea.KeyMsg) tea.Cmd {
+	switch k.Type {
+	case tea.KeyEnter:
+		return m.submitGoto()
+	case tea.KeyEsc:
+		m.cancelGoto()
+		return nil
+	}
+	if k.Type == tea.KeyRunes {
+		hasDollar := m.gotoCol || strings.ContainsRune(m.input.Value(), '$')
+		allowed := make([]rune, 0, len(k.Runes))
+		for _, r := range k.Runes {
+			switch {
+			case r >= '0' && r <= '9':
+				allowed = append(allowed, r)
+			case r == '$' && !hasDollar:
+				hasDollar = true
+				allowed = append(allowed, r)
+			}
+		}
+		if len(allowed) == 0 {
+			return nil
+		}
+		k.Runes = allowed
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(k)
+	return cmd
 }
 
 func (m *Model) clearSearch() tea.Cmd {
@@ -710,8 +877,7 @@ func (m *Model) clearSearch() tea.Cmd {
 func (m *Model) submitSearch() tea.Cmd {
 	query := m.input.Value()
 	m.searching = false
-	m.input.Blur()
-	m.input.Reset()
+	m.resetInput()
 	if query == "" {
 		return m.clearSearch()
 	}
@@ -768,8 +934,7 @@ func (m *Model) handleSearchInput(k tea.KeyMsg) tea.Cmd {
 		return m.submitSearch()
 	case tea.KeyEsc:
 		m.searching = false
-		m.input.Blur()
-		m.input.Reset()
+		m.resetInput()
 		return nil
 	}
 	var cmd tea.Cmd
@@ -777,11 +942,23 @@ func (m *Model) handleSearchInput(k tea.KeyMsg) tea.Cmd {
 	return cmd
 }
 
+func (m *Model) copyCurrentCell() tea.Cmd {
+	if m.meta.Rows == 0 || m.meta.Cols == 0 || m.writeClipboard == nil {
+		return nil
+	}
+	value, ok := m.cellAt(m.row, m.col)
+	if !ok {
+		return nil
+	}
+	return copyCellCmd(value, m.writeClipboard)
+}
+
 func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
 	if key == "ctrl+c" {
 		return tea.Quit
 	}
+	m.notice = ""
 	if m.loadErr != nil {
 		if key == "q" || key == "esc" {
 			return tea.Quit
@@ -790,6 +967,9 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 	}
 	if m.searching {
 		return m.handleSearchInput(k)
+	}
+	if m.gotoing {
+		return m.handleGotoInput(k)
 	}
 	if key == "q" {
 		return tea.Quit
@@ -850,8 +1030,14 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 		m.showCell = false
 	case "enter":
 		m.openCellPopup()
+	case "y":
+		return m.copyCurrentCell()
 	case "/":
 		return m.startSearch()
+	case ":":
+		return m.startGoto(false)
+	case "$":
+		return m.startGoto(true)
 	case "n":
 		return m.matchStep(matchNext)
 	case "N":
@@ -878,8 +1064,6 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 		}
 	case "0":
 		m.moveTo(m.row, 0)
-	case "$":
-		m.moveTo(m.row, m.meta.Cols-1)
 	}
 	return nil
 }

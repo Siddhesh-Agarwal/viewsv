@@ -139,7 +139,7 @@ func TestHelpOverlay(t *testing.T) {
 		t.Fatal("? did not open help")
 	}
 	plain := ansi.Strip(m.View())
-	for _, want := range []string{"viewsv", "move up / down", "search all cells", "quit", "close"} {
+	for _, want := range []string{"viewsv", "move up / down", "search all cells", ":N", "$M", "copy current cell", "quit", "close"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("help missing %q:\n%s", want, plain)
 		}
@@ -182,7 +182,7 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 		t.Fatal("help did not open")
 	}
 	plain := ansi.Strip(m.View())
-	if !strings.Contains(plain, "viewsv — keys (1-6/11)") {
+	if !strings.Contains(plain, "viewsv — keys (1-6/13)") {
 		t.Errorf("help title missing scroll position:\n%s", plain)
 	}
 	if strings.Contains(plain, "quit") {
@@ -201,7 +201,7 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 		t.Errorf("G helpScroll = %d, want %d", m.helpScroll, m.helpMaxScroll())
 	}
 	plain = ansi.Strip(m.View())
-	if !strings.Contains(plain, "quit") || !strings.Contains(plain, "6-11/11") {
+	if !strings.Contains(plain, "quit") || !strings.Contains(plain, "8-13/13") {
 		t.Errorf("scrolled help should show last entries:\n%s", plain)
 	}
 	m.handleKey(keyMsg("g"))
@@ -217,7 +217,7 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 		t.Errorf("resize left helpScroll at %d, want 0", m.helpScroll)
 	}
 	plain = ansi.Strip(m.View())
-	if !strings.Contains(plain, "viewsv — keys") || strings.Contains(plain, "/11)") {
+	if !strings.Contains(plain, "viewsv — keys") || strings.Contains(plain, "/13)") {
 		t.Errorf("full help title should not show scroll position:\n%s", plain)
 	}
 	if !strings.Contains(plain, "quit") {
