@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -432,6 +431,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		blockEnd := blockStart + msg.block.Ref.Rows
 		if blockStart < visEnd && blockEnd > visStart {
 			m.cache.AddProtected(msg.block, visStart, visEnd)
+			if len(msg.block.Widths) > 0 {
+				for c, w := range msg.block.Widths {
+					if c < len(m.meta.Widths) && w > m.meta.Widths[c] {
+						m.meta.Widths[c] = w
+					}
+				}
+				m.syncViewport()
+			}
 			if m.hits != nil && !m.hitsSpilled {
 				flags, err := m.hits.FlagsForRows(blockStart, blockEnd)
 				if err != nil {
@@ -1059,29 +1066,13 @@ func (m *Model) copyCurrentRow() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	value, err := formatRow(record, m.meta.Cols, m.store.Delimiter())
+	value, err := m.store.FormatRow(record, m.meta.Cols)
 	if err != nil {
 		return func() tea.Msg {
 			return copiedMsg{success: "copied row", err: err}
 		}
 	}
 	return copyTextCmd(value, "copied row", m.writeClipboard)
-}
-
-func formatRow(record []string, cols int, delim rune) (string, error) {
-	cells := make([]string, max(len(record), cols))
-	copy(cells, record)
-	var b strings.Builder
-	w := csv.NewWriter(&b)
-	w.Comma = delim
-	if err := w.Write(cells); err != nil {
-		return "", err
-	}
-	w.Flush()
-	if err := w.Error(); err != nil {
-		return "", err
-	}
-	return b.String(), nil
 }
 
 func (m *Model) startYank() tea.Cmd {

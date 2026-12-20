@@ -18,16 +18,16 @@ import (
 // version is overridden at release build time via -ldflags.
 var version = "0.1.0"
 
-const usageText = `viewsv — read-only interactive CSV/TSV viewer
+const usageText = `viewsv — read-only interactive CSV/TSV/Parquet viewer
 
 Usage:
   viewsv [flags] <file>
   cat data.csv | viewsv [flags]
 
 Flags:
-  -d, --delimiter <char>   field delimiter: one character, \t, or "tab"
+  -d, --delimiter <char>   CSV/TSV field delimiter: one character, \t, or "tab"
                            (default: from extension, else sniffed)
-      --no-header          treat the first row as data
+      --no-header          treat the first CSV/TSV row as data
       --version            print version and exit
   -h, --help               show this help and exit
 
