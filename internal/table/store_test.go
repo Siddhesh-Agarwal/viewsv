@@ -213,8 +213,8 @@ func TestStoreSniffDelimiterTrimsPartialSampleRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	if st.delim != want {
-		t.Fatalf("lazy delimiter = %q, want eager delimiter %q", st.delim, want)
+	if got := st.Delimiter(); got != want {
+		t.Fatalf("lazy delimiter = %q, want eager delimiter %q", got, want)
 	}
 }
 
