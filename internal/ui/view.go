@@ -360,7 +360,11 @@ func (m *Model) tableView(w, h int) string {
 	for i := 0; i < dataH; i++ {
 		if m.meta.Rows == 0 {
 			if i == 0 {
-				lines = append(lines, padLineToWidth(" "+styleDim.Render("(no data rows)"), w))
+				label := "(no data rows)"
+				if m.meta.Indexing {
+					label = "(indexing…)"
+				}
+				lines = append(lines, padLineToWidth(" "+styleDim.Render(label), w))
 			} else {
 				lines = append(lines, strings.Repeat(" ", w))
 			}

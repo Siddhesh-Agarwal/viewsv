@@ -29,10 +29,12 @@ Flags:
 
 - `-d, --delimiter <char>` — override the CSV/TSV delimiter: a single character, `\t`, or `tab`
 - `--no-header` — treat the first CSV/TSV row as data
+- `--head <n>` — show only the first n data rows (`0` shows the header only)
+- `--tail <n>` — show only the last n data rows (`0` shows the header only)
 - `--version` — print version and exit
 - `-h, --help` — print help and exit
 
-Parquet files use their embedded schema for column names and values; `--delimiter` and `--no-header` are not supported for Parquet input.
+`--head` and `--tail` cannot be combined. On CSV and piped input, `--tail` scans the input once to find the last rows. Parquet files use their embedded schema for column names and values; `--delimiter` and `--no-header` are not supported for Parquet input.
 
 Examples:
 
@@ -40,6 +42,9 @@ Examples:
 viewsv data.csv
 viewsv -d ';' export.txt
 viewsv -d '\t' --no-header data.txt
+viewsv --head 20 data.csv
+viewsv --tail 10 data.parquet
+cat data.csv | viewsv --head 5
 viewsv data.parquet
 cat data.csv | viewsv
 ```

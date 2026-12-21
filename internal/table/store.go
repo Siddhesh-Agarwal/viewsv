@@ -39,6 +39,7 @@ type Options struct {
 	Filename  string // display name for errors
 	Delimiter rune   // explicit override or 0
 	NoHeader  bool
+	RowLimit  RowLimit
 	Limits    Limits
 	Stdin     io.Reader // nil means os.Stdin
 }
@@ -88,6 +89,9 @@ const (
 )
 
 func Open(opts Options) (*Store, error) {
+	if err := opts.RowLimit.validate(); err != nil {
+		return nil, err
+	}
 	displayName := opts.Filename
 	if displayName == "" {
 		if opts.File != "" {
@@ -156,7 +160,7 @@ func Open(opts Options) (*Store, error) {
 			}
 			in.size = info.Size()
 		}
-		backend, err := openParquet(in, displayName, opts.Limits)
+		backend, err := openParquet(in, displayName, opts.Limits, opts.RowLimit)
 		if err != nil {
 			in.Close()
 			return nil, err
