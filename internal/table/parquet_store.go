@@ -23,12 +23,14 @@ type parquetStore struct {
 	in          *input
 	displayName string
 
-	header     []string
-	cols       int
-	totalRows  int
-	widths     []int
-	formatters []func(parquet.Value) string
-	rowGroups  []parquetRowGroup
+	header      []string
+	cols        int
+	totalRows   int
+	startRow    int
+	visibleRows int
+	widths      []int
+	formatters  []func(parquet.Value) string
+	rowGroups   []parquetRowGroup
 
 	done   bool
 	closed bool
@@ -41,7 +43,7 @@ type parquetRowGroup struct {
 	group     parquet.RowGroup
 }
 
-func openParquet(in *input, displayName string, lim Limits) (*parquetStore, error) {
+func openParquet(in *input, displayName string, lim Limits, rowLimit RowLimit) (*parquetStore, error) {
 	size, ok := in.Size()
 	if !ok || size < 0 {
 		return nil, fmt.Errorf("%s: cannot read Parquet input size", displayName)
@@ -109,12 +111,15 @@ func openParquet(in *input, displayName string, lim Limits) (*parquetStore, erro
 		widths[i] = cappedCellWidth(name)
 	}
 
+	startRow, visibleRows := resolveRowLimit(totalRows, rowLimit)
 	return &parquetStore{
 		in:          in,
 		displayName: displayName,
 		header:      header,
 		cols:        len(header),
 		totalRows:   totalRows,
+		startRow:    startRow,
+		visibleRows: visibleRows,
 		widths:      widths,
 		formatters:  formatters,
 		rowGroups:   rowGroups,
@@ -127,7 +132,7 @@ func (s *parquetStore) snapshot() Snapshot {
 		Header:       copyStrings(s.header),
 		Cols:         s.cols,
 		Widths:       copyInts(s.widths),
-		Rows:         s.totalRows,
+		Rows:         s.visibleRows,
 		Indexing:     false,
 		IndexedBytes: totalBytes,
 		TotalBytes:   totalBytes,
@@ -177,12 +182,19 @@ func (s *parquetStore) LoadBlock(row int) (DataBlock, error) {
 		s.mu.Unlock()
 		return DataBlock{}, ErrTableStoreClosed
 	}
+	startRow := s.startRow
+	visibleRows := s.visibleRows
+	totalRows := s.totalRows
 	s.mu.Unlock()
 
-	if row < 0 || row >= s.totalRows {
+	if row < 0 || row >= visibleRows {
 		return DataBlock{}, fmt.Errorf("row %d: no block", row)
 	}
-	idx, ok := s.findRowGroup(row)
+	rawRow := startRow + row
+	if rawRow < 0 || rawRow >= totalRows {
+		return DataBlock{}, fmt.Errorf("row %d: no block", row)
+	}
+	idx, ok := s.findRowGroup(rawRow)
 	if !ok {
 		return DataBlock{}, fmt.Errorf("row %d: no block", row)
 	}
@@ -191,17 +203,23 @@ func (s *parquetStore) LoadBlock(row int) (DataBlock, error) {
 	if blockRows <= 0 {
 		blockRows = rg.rows
 	}
-	local := row - rg.startRow
-	start := rg.startRow + (local/blockRows)*blockRows
-	count := min(blockRows, rg.startRow+rg.rows-start)
+	local := rawRow - rg.startRow
+	blockStart := rg.startRow + (local/blockRows)*blockRows
+	blockEnd := min(blockStart+blockRows, rg.startRow+rg.rows)
+	rawFrom := max(blockStart, startRow)
+	rawTo := min(blockEnd, startRow+visibleRows)
+	if rawFrom >= rawTo {
+		return DataBlock{}, fmt.Errorf("row %d: no block", row)
+	}
 
+	count := rawTo - rawFrom
 	rows := make([][]string, 0, count)
-	err := readParquetRows(rg.group, int64(start-rg.startRow), count, func(parquetRow parquet.Row) error {
+	err := readParquetRows(rg.group, int64(rawFrom-rg.startRow), count, func(parquetRow parquet.Row) error {
 		rows = append(rows, s.formatRow(parquetRow))
 		return nil
 	})
 	if err != nil {
-		return DataBlock{}, fmt.Errorf("%s: load block at row %d: %w", s.displayName, start, err)
+		return DataBlock{}, fmt.Errorf("%s: load block at row %d: %w", s.displayName, rawFrom, err)
 	}
 	widths := make([]int, s.cols)
 	copy(widths, s.widths)
@@ -215,7 +233,7 @@ func (s *parquetStore) LoadBlock(row int) (DataBlock, error) {
 		}
 	}
 	return DataBlock{
-		Ref:    BlockRef{StartRow: start, Rows: len(rows)},
+		Ref:    BlockRef{StartRow: rawFrom - startRow, Rows: len(rows)},
 		Rows:   rows,
 		Widths: widths,
 	}, nil
@@ -249,19 +267,31 @@ func (s *parquetStore) search(ctx context.Context, query string, col int, regex 
 		return nil, fmt.Errorf("search: table scan not complete")
 	}
 	rowGroups := append([]parquetRowGroup(nil), s.rowGroups...)
-	expectedRows := s.totalRows
+	winStart := s.startRow
+	winEnd := s.startRow + s.visibleRows
+	expectedRows := s.visibleRows
 	s.mu.Unlock()
+
+	if expectedRows == 0 {
+		return NewHitList(memLimit), nil
+	}
 
 	hits := NewHitList(memLimit)
 	seenRows := 0
 	for _, rg := range rowGroups {
+		from := max(rg.startRow, winStart)
+		to := min(rg.startRow+rg.rows, winEnd)
+		if from >= to {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			hits.Close()
 			return nil, err
 		}
-		row := rg.startRow
+		row := from - winStart
+		count := to - from
 		readRows := 0
-		err := readParquetRows(rg.group, 0, rg.rows, func(parquetRow parquet.Row) error {
+		err := readParquetRows(rg.group, int64(from-rg.startRow), count, func(parquetRow parquet.Row) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -287,7 +317,7 @@ func (s *parquetStore) search(ctx context.Context, query string, col int, regex 
 			}
 			return nil, fmt.Errorf("%s: read Parquet: %w", s.displayName, err)
 		}
-		if readRows != rg.rows {
+		if readRows != count {
 			hits.Close()
 			return nil, fmt.Errorf("%s: read Parquet: %w", s.displayName, io.ErrUnexpectedEOF)
 		}

@@ -25,6 +25,7 @@ type csvStore struct {
 	displayName string
 	isStdin     bool
 	noHeader    bool
+	rowLimit    RowLimit
 	lim         Limits
 	header      []string
 	ix          *checkpointIndex
@@ -37,6 +38,7 @@ type csvStore struct {
 	cols          int
 	widths        []int
 	publishedRows int
+	tailStart     int
 
 	provisionalReady  bool
 	provisionalCols   int
@@ -121,6 +123,7 @@ func openCSV(in *input, br *bufio.Reader, opts Options, displayName string, isSt
 		displayName:   displayName,
 		isStdin:       isStdin,
 		noHeader:      opts.NoHeader,
+		rowLimit:      opts.RowLimit,
 		lim:           opts.Limits,
 		header:        header,
 		ix:            newCheckpointIndex(opts.Limits.CheckpointMemBytes),
@@ -136,6 +139,21 @@ func openCSV(in *input, br *bufio.Reader, opts Options, displayName string, isSt
 		for i, cell := range header {
 			s.widths[i] = cappedCellWidth(cell)
 		}
+	}
+	if opts.RowLimit.Kind != RowLimitNone && opts.RowLimit.N == 0 {
+		if opts.NoHeader {
+			rec, err := cr.Read()
+			if err != nil && err != io.EOF {
+				in.Close()
+				return nil, fmt.Errorf("%s: parse CSV: %w", displayName, err)
+			}
+			if err == nil {
+				s.updateMetadata(rec)
+			}
+			s.nextOffset = baseOffset + cr.InputOffset()
+			s.curBlockStart = s.nextOffset
+		}
+		s.done = true
 	}
 	return s, nil
 }
@@ -215,17 +233,39 @@ func (s *csvStore) indexBytesLocked() int64 {
 	return off
 }
 
+func (s *csvStore) visibleWindowLocked() (start, count int) {
+	if s.rowLimit.Kind == RowLimitTail {
+		if !s.done {
+			return 0, 0
+		}
+		return s.tailStart, s.publishedRows - s.tailStart
+	}
+	return 0, s.publishedRows
+}
+
 func (s *csvStore) snapshotFinalLocked() Snapshot {
-	snap := Snapshot{
+	_, rows := s.visibleWindowLocked()
+	return Snapshot{
 		Header:       storeDisplayHeader(s.header, s.cols, s.noHeader),
 		Cols:         s.cols,
 		Widths:       copyInts(s.widths),
-		Rows:         s.publishedRows,
+		Rows:         rows,
 		Indexing:     false,
 		IndexedBytes: s.indexBytesLocked(),
 		TotalBytes:   s.totalBytes,
 	}
-	return snap
+}
+
+func (s *csvStore) snapshotTailProgressLocked() Snapshot {
+	return Snapshot{
+		Header:       storeDisplayHeader(s.header, s.cols, s.noHeader),
+		Cols:         s.cols,
+		Widths:       copyInts(s.widths),
+		Rows:         0,
+		Indexing:     true,
+		IndexedBytes: s.indexBytesLocked(),
+		TotalBytes:   s.totalBytes,
+	}
 }
 
 func (s *csvStore) snapshotProvisionalLocked() Snapshot {
@@ -299,7 +339,12 @@ func (s *csvStore) Scan(maxRows int) ScanResult {
 		return nil
 	}
 
+	tailMode := s.rowLimit.Kind == RowLimitTail
+	headLimit := s.rowLimit.Kind == RowLimitHead
 	for rowsRead < maxRows {
+		if headLimit && s.publishedRows+len(s.curRows) >= s.rowLimit.N {
+			break
+		}
 		rowStart := s.nextOffset
 		rec, err := s.cr.Read()
 		if err == io.EOF {
@@ -342,7 +387,8 @@ func (s *csvStore) Scan(maxRows int) ScanResult {
 		}
 	}
 
-	if readErr == nil && reachedEOF {
+	reachedLimit := headLimit && s.publishedRows+len(s.curRows) >= s.rowLimit.N
+	if readErr == nil && (reachedEOF || reachedLimit) {
 		if err := closeBlock(); err != nil {
 			readErr = err
 		}
@@ -364,19 +410,29 @@ func (s *csvStore) Scan(maxRows int) ScanResult {
 			s.setProvisionalLocked(callRows)
 		}
 		snap := s.snapshotProvisionalLocked()
+		if tailMode {
+			snap.Rows = 0
+		}
 		snap.Indexing = false
 		s.stickyErr = readErr
 		s.errSnapshot = snap
 		return ScanResult{Blocks: blocks, Snapshot: snap, Err: readErr}
 	}
 
-	if reachedEOF {
+	if reachedEOF || reachedLimit {
 		s.done = true
+		if tailMode {
+			s.tailStart = s.publishedRows - min(s.rowLimit.N, s.publishedRows)
+			return ScanResult{Snapshot: s.snapshotFinalLocked(), Done: true}
+		}
 		return ScanResult{Blocks: blocks, Snapshot: s.snapshotFinalLocked(), Done: true}
 	}
 
 	if !s.provisionalReady {
 		s.setProvisionalLocked(callRows)
+	}
+	if tailMode {
+		return ScanResult{Snapshot: s.snapshotTailProgressLocked(), Done: false}
 	}
 	return ScanResult{Blocks: blocks, Snapshot: s.snapshotProvisionalLocked(), Done: false}
 }
@@ -407,9 +463,15 @@ func (s *csvStore) LoadBlock(row int) (DataBlock, error) {
 		s.mu.Unlock()
 		return DataBlock{}, ErrTableStoreClosed
 	}
+	start, count := s.visibleWindowLocked()
+	if row < 0 || row >= count {
+		s.mu.Unlock()
+		return DataBlock{}, fmt.Errorf("row %d: no block", row)
+	}
+	rawRow := start + row
 	s.mu.Unlock()
 
-	ref, ok, err := s.ix.Lookup(row)
+	ref, ok, err := s.ix.Lookup(rawRow)
 	if err != nil {
 		return DataBlock{}, err
 	}
@@ -428,8 +490,16 @@ func (s *csvStore) LoadBlock(row int) (DataBlock, error) {
 	r.FieldsPerRecord = -1
 	r.LazyQuotes = true
 
-	rows := make([][]string, 0, ref.Rows)
+	skip := 0
+	if start > ref.StartRow {
+		skip = start - ref.StartRow
+	}
+	rows := make([][]string, 0, ref.Rows-skip)
+	sliceOffset := ref.Offset
 	for i := 0; i < ref.Rows; i++ {
+		if i == skip {
+			sliceOffset = ref.Offset + int64(r.InputOffset())
+		}
 		rec, err := r.Read()
 		if err != nil {
 			if err == io.EOF {
@@ -437,9 +507,16 @@ func (s *csvStore) LoadBlock(row int) (DataBlock, error) {
 			}
 			return DataBlock{}, fmt.Errorf("load block at row %d: %w", ref.StartRow, err)
 		}
+		if i < skip {
+			continue
+		}
 		rows = append(rows, rec)
 	}
-	return DataBlock{Ref: ref, Rows: rows}, nil
+	displayStart := ref.StartRow + skip - start
+	return DataBlock{
+		Ref:  BlockRef{StartRow: displayStart, Rows: len(rows), Offset: sliceOffset},
+		Rows: rows,
+	}, nil
 }
 
 func (s *csvStore) Close() error {

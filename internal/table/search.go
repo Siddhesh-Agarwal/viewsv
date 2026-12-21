@@ -92,19 +92,39 @@ func (s *csvStore) search(ctx context.Context, query string, col int, regex bool
 	file := s.in.file
 	baseOffset := s.baseOffset
 	totalBytes := s.totalBytes
-	expectedRows := s.publishedRows
 	expectHeader := !s.noHeader && s.cols > 0
 	delim := s.delim
+	start, expectedRows := s.visibleWindowLocked()
+	searchOffset := baseOffset
+	skipRows := 0
+	if start > 0 {
+		ref, ok, err := s.ix.Lookup(start)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		if !ok {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("search: row %d: no block", start)
+		}
+		searchOffset = ref.Offset
+		skipRows = start - ref.StartRow
+		expectHeader = false
+	}
 	s.mu.Unlock()
 
-	// Read from the backing file at baseOffset so a leading UTF-8 BOM is
-	// skipped and each search has its own cursor. Regular files are bounded to
-	// the size snapshot taken when they were opened.
+	if expectedRows == 0 {
+		return NewHitList(memLimit), nil
+	}
+
+	// Read from the backing file at the window start so a leading UTF-8 BOM
+	// is skipped and each search has its own cursor. Regular files are bounded
+	// to the size snapshot taken when they were opened.
 	length := int64(1) << 62
 	if totalBytes >= 0 {
-		length = max(int64(0), totalBytes-baseOffset)
+		length = max(int64(0), totalBytes-searchOffset)
 	}
-	sr := io.NewSectionReader(file, baseOffset, length)
+	sr := io.NewSectionReader(file, searchOffset, length)
 	r := csv.NewReader(sr)
 	r.Comma = delim
 	r.FieldsPerRecord = -1
@@ -121,20 +141,24 @@ func (s *csvStore) search(ctx context.Context, query string, col int, regex bool
 			return nil, s.wrapScanError(err)
 		}
 	}
+	for i := 0; i < skipRows; i++ {
+		if _, err := r.Read(); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			hits.Close()
+			return nil, s.wrapScanError(err)
+		}
+	}
 
-	row := 0
-	for {
+	for row := 0; row < expectedRows; row++ {
 		if err := ctx.Err(); err != nil {
 			hits.Close()
 			return nil, err
 		}
 		rec, err := r.Read()
 		if err == io.EOF {
-			if row < expectedRows {
-				hits.Close()
-				return nil, s.wrapScanError(io.ErrUnexpectedEOF)
-			}
-			break
+			err = io.ErrUnexpectedEOF
 		}
 		if err != nil {
 			hits.Close()
@@ -151,7 +175,6 @@ func (s *csvStore) search(ctx context.Context, query string, col int, regex bool
 				}
 			}
 		}
-		row++
 	}
 	return hits, nil
 }

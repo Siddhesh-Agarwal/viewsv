@@ -28,6 +28,8 @@ Flags:
   -d, --delimiter <char>   CSV/TSV field delimiter: one character, \t, or "tab"
                            (default: from extension, else sniffed)
       --no-header          treat the first CSV/TSV row as data
+      --head <n>           show only the first n data rows
+      --tail <n>           show only the last n data rows
       --version            print version and exit
   -h, --help               show this help and exit
 
@@ -46,6 +48,7 @@ Keys:
 type options struct {
 	delimiter rune // 0 means not set
 	noHeader  bool
+	rowLimit  table.RowLimit
 	version   bool
 	help      bool
 	file      string
@@ -82,6 +85,9 @@ func parseArgs(args []string) (options, error) {
 	fs.Var(&delim, "d", "field delimiter")
 	fs.Var(&delim, "delimiter", "field delimiter")
 	fs.BoolVar(&opts.noHeader, "no-header", false, "treat the first row as data")
+	var head, tail int
+	fs.IntVar(&head, "head", 0, "show only the first N data rows")
+	fs.IntVar(&tail, "tail", 0, "show only the last N data rows")
 	fs.BoolVar(&opts.version, "version", false, "print version and exit")
 	helpLong := fs.Bool("help", false, "show help")
 	helpShort := fs.Bool("h", false, "show help")
@@ -91,6 +97,31 @@ func parseArgs(args []string) (options, error) {
 	}
 	opts.help = *helpLong || *helpShort
 	opts.delimiter = delim.value
+
+	var headSet, tailSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "head":
+			headSet = true
+		case "tail":
+			tailSet = true
+		}
+	})
+	if headSet && tailSet {
+		return opts, fmt.Errorf("--head and --tail cannot be used together")
+	}
+	if headSet {
+		if head < 0 {
+			return opts, fmt.Errorf("--head must be >= 0, got %d", head)
+		}
+		opts.rowLimit = table.RowLimit{Kind: table.RowLimitHead, N: head}
+	}
+	if tailSet {
+		if tail < 0 {
+			return opts, fmt.Errorf("--tail must be >= 0, got %d", tail)
+		}
+		opts.rowLimit = table.RowLimit{Kind: table.RowLimitTail, N: tail}
+	}
 
 	rest := fs.Args()
 	if len(rest) > 1 {
@@ -145,7 +176,7 @@ func main() {
 		progOpts = append(progOpts, tea.WithInput(tty))
 	}
 
-	m := ui.NewModel(opts.file, name, opts.delimiter, opts.noHeader)
+	m := ui.NewModelWithRowLimit(opts.file, name, opts.delimiter, opts.noHeader, opts.rowLimit)
 	p := tea.NewProgram(m, progOpts...)
 	final, err := p.Run()
 	if code := ui.FinishModel(m, final, err, os.Stderr); code != 0 {

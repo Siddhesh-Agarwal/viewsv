@@ -223,6 +223,7 @@ type Model struct {
 	filename  string // display name
 	delimiter rune   // delimiter override; 0 means auto
 	noHeader  bool
+	rowLimit  table.RowLimit
 	lim       table.Limits
 	stdin     io.Reader
 
@@ -278,10 +279,18 @@ type Model struct {
 }
 
 func NewModel(file, filename string, delimiter rune, noHeader bool) *Model {
-	return newModelWithLimits(file, filename, delimiter, noHeader, table.DefaultLimits())
+	return newModelWithOptions(file, filename, delimiter, noHeader, table.RowLimit{}, table.DefaultLimits())
+}
+
+func NewModelWithRowLimit(file, filename string, delimiter rune, noHeader bool, rowLimit table.RowLimit) *Model {
+	return newModelWithOptions(file, filename, delimiter, noHeader, rowLimit, table.DefaultLimits())
 }
 
 func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, lim table.Limits) *Model {
+	return newModelWithOptions(file, filename, delimiter, noHeader, table.RowLimit{}, lim)
+}
+
+func newModelWithOptions(file, filename string, delimiter rune, noHeader bool, rowLimit table.RowLimit, lim table.Limits) *Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.Placeholder = "search"
@@ -292,6 +301,7 @@ func newModelWithLimits(file, filename string, delimiter rune, noHeader bool, li
 		filename:          filename,
 		delimiter:         delimiter,
 		noHeader:          noHeader,
+		rowLimit:          rowLimit,
 		lim:               lim,
 		stdin:             os.Stdin,
 		cache:             table.NewBlockCache(lim.CacheBytes),
@@ -310,6 +320,7 @@ func (m *Model) tableOptions() table.Options {
 		Filename:  m.filename,
 		Delimiter: m.delimiter,
 		NoHeader:  m.noHeader,
+		RowLimit:  m.rowLimit,
 		Limits:    m.lim,
 		Stdin:     m.stdin,
 	}
