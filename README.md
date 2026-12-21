@@ -44,7 +44,6 @@ viewsv -d ';' export.txt
 viewsv -d '\t' --no-header data.txt
 viewsv --head 20 data.csv
 viewsv --tail 10 data.parquet
-cat data.csv | viewsv --head 5
 viewsv data.parquet
 cat data.csv | viewsv
 ```
