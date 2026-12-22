@@ -16,9 +16,9 @@ import (
 )
 
 // version is overridden at release build time via -ldflags.
-var version = "0.1.0"
+var version = "0.8.0"
 
-const usageText = `viewsv — read-only interactive CSV/TSV/Parquet viewer
+const usageText = `viewsv — read-only interactive CSV/TSV/Parquet/JSONL viewer
 
 Usage:
   viewsv [flags] <file>
@@ -33,14 +33,22 @@ Flags:
       --version            print version and exit
   -h, --help               show this help and exit
 
+JSONL/NDJSON input is detected by extension or content. --delimiter and
+--no-header are not supported for Parquet or JSONL input.
+
 Keys:
   arrows / hjkl            move cursor
   PgUp / PgDn              page up / down
   g / G                    first / last row
   0 / $                    first / last column
-  Enter                    show full cell value
+  v                        select cells (y copies as TSV)
+  y / yy                   copy cell / row
+  Y                        copy column
+  :export <path>           export selection or all rows
+  Enter                    show full cell value (p toggles JSON pretty/raw)
+  i                        file info and schema
   /                        search (n / N for next / previous match)
-  Esc                      clear search / close overlay
+  Esc                      clear search / cancel selection / close overlay
   ?                        help
   q                        quit
 `

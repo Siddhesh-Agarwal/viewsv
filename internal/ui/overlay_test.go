@@ -133,7 +133,7 @@ func TestCellPopupSizesAndResize(t *testing.T) {
 }
 
 func TestHelpOverlay(t *testing.T) {
-	m := newLoadedModel(t, "a,b\n1,2\n3,4\n", ',', false, 60, 20, table.DefaultLimits())
+	m := newLoadedModel(t, "a,b\n1,2\n3,4\n", ',', false, 60, 26, table.DefaultLimits())
 	m.handleKey(keyMsg("?"))
 	if !m.showHelp {
 		t.Fatal("? did not open help")
@@ -182,7 +182,7 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 		t.Fatal("help did not open")
 	}
 	plain := ansi.Strip(m.View())
-	if !strings.Contains(plain, "viewsv — keys (1-6/14)") {
+	if !strings.Contains(plain, "viewsv — keys (1-6/19)") {
 		t.Errorf("help title missing scroll position:\n%s", plain)
 	}
 	if strings.Contains(plain, "quit") {
@@ -201,7 +201,7 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 		t.Errorf("G helpScroll = %d, want %d", m.helpScroll, m.helpMaxScroll())
 	}
 	plain = ansi.Strip(m.View())
-	if !strings.Contains(plain, "quit") || !strings.Contains(plain, "9-14/14") {
+	if !strings.Contains(plain, "quit") || !strings.Contains(plain, "14-19/19") {
 		t.Errorf("scrolled help should show last entries:\n%s", plain)
 	}
 	m.handleKey(keyMsg("g"))
@@ -212,12 +212,12 @@ func TestHelpScrollsOnSmallTerminal(t *testing.T) {
 	// Growing the terminal so everything fits clamps the scroll and hides
 	// the scroll indicator.
 	m.handleKey(keyMsg("G"))
-	m.Update(tea.WindowSizeMsg{Width: 60, Height: 24})
+	m.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
 	if m.helpScroll != 0 {
 		t.Errorf("resize left helpScroll at %d, want 0", m.helpScroll)
 	}
 	plain = ansi.Strip(m.View())
-	if !strings.Contains(plain, "viewsv — keys") || strings.Contains(plain, "/14)") {
+	if !strings.Contains(plain, "viewsv — keys") || strings.Contains(plain, "/19)") {
 		t.Errorf("full help title should not show scroll position:\n%s", plain)
 	}
 	if !strings.Contains(plain, "quit") {
