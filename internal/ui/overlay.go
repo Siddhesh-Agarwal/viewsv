@@ -48,8 +48,19 @@ func (m *Model) popupLayout(w, h int) (innerW, visible int, showTitle, showFoote
 }
 
 // popupValueLines returns the full cell value, escaped and wrapped to innerW.
+// Valid JSON object/array cells are pretty-printed unless raw mode is on.
 func (m *Model) popupValueLines(innerW int) []string {
-	return text.WrapText(text.Sanitize(m.cellValue), innerW)
+	value := m.cellValue
+	if m.cellIsJSON && !m.cellRaw {
+		if pretty, ok := prettyJSON(value); ok {
+			lines := strings.Split(pretty, "\n")
+			for i := range lines {
+				lines[i] = text.Sanitize(lines[i])
+			}
+			return text.WrapText(strings.Join(lines, "\n"), innerW)
+		}
+	}
+	return text.WrapText(text.Sanitize(value), innerW)
 }
 
 func (m *Model) popupMaxScroll() int {
@@ -75,6 +86,8 @@ func (m *Model) openCellPopup() {
 	m.showCell = true
 	m.showHelp = false
 	m.cellScroll = 0
+	m.cellRaw = false
+	_, m.cellIsJSON = prettyJSON(value)
 }
 
 func (m *Model) cellView(w, h int) string {
@@ -98,22 +111,38 @@ func (m *Model) cellView(w, h int) string {
 		content = append(content, padRight(lines[i], innerW))
 	}
 	if showFooter {
-		content = append(content, padLineToWidth(styleDim.Render(popupFooter(start, end, len(lines), visible, innerW)), innerW))
+		content = append(content, padLineToWidth(styleDim.Render(popupFooter(start, end, len(lines), visible, innerW, m.cellIsJSON)), innerW))
 	}
 	box := styleBox.Render(strings.Join(content, "\n"))
 	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, box)
 }
 
 // popupFooter picks the most detailed footer that fits in width cells.
-func popupFooter(start, end, total, visible, width int) string {
+func popupFooter(start, end, total, visible, width int, canPretty bool) string {
 	if total <= visible {
+		if canPretty {
+			if c := "p raw/pretty · Enter/Esc close"; text.DisplayWidth(c) <= width {
+				return c
+			}
+		}
 		return text.Truncate("Enter/Esc close", width)
 	}
-	candidates := []string{
-		fmt.Sprintf("lines %d-%d of %d · ↑/↓ PgUp/PgDn scroll · Enter/Esc close", start+1, end, total),
-		fmt.Sprintf("lines %d-%d of %d · ↑/↓ scroll · Enter/Esc close", start+1, end, total),
-		fmt.Sprintf("%d-%d/%d · Enter/Esc close", start+1, end, total),
-		fmt.Sprintf("%d-%d/%d · Esc close", start+1, end, total),
+	var candidates []string
+	if canPretty {
+		candidates = []string{
+			fmt.Sprintf("lines %d-%d of %d · ↑/↓ PgUp/PgDn scroll · p raw/pretty · Enter/Esc close", start+1, end, total),
+			fmt.Sprintf("lines %d-%d of %d · ↑/↓ scroll · p raw/pretty · Enter/Esc close", start+1, end, total),
+			fmt.Sprintf("%d-%d/%d · p raw/pretty · Enter/Esc close", start+1, end, total),
+			fmt.Sprintf("%d-%d/%d · p raw/pretty · Esc", start+1, end, total),
+			fmt.Sprintf("%d-%d/%d · Esc", start+1, end, total),
+		}
+	} else {
+		candidates = []string{
+			fmt.Sprintf("lines %d-%d of %d · ↑/↓ PgUp/PgDn scroll · Enter/Esc close", start+1, end, total),
+			fmt.Sprintf("lines %d-%d of %d · ↑/↓ scroll · Enter/Esc close", start+1, end, total),
+			fmt.Sprintf("%d-%d/%d · Enter/Esc close", start+1, end, total),
+			fmt.Sprintf("%d-%d/%d · Esc close", start+1, end, total),
+		}
 	}
 	for _, c := range candidates {
 		if text.DisplayWidth(c) <= width {

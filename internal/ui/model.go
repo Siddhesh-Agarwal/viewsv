@@ -275,6 +275,8 @@ type Model struct {
 	showCell   bool
 	cellScroll int
 	cellValue  string
+	cellIsJSON bool
+	cellRaw    bool
 	showInfo   bool
 	info       table.Info
 	infoLoaded bool
@@ -1233,6 +1235,11 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 			m.cellScroll = 0
 		case "G":
 			m.cellScroll = maxScroll
+		case "p":
+			if m.cellIsJSON {
+				m.cellRaw = !m.cellRaw
+				m.cellScroll = 0
+			}
 		}
 		return nil
 	}
