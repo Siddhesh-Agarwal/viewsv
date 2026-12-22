@@ -70,7 +70,7 @@ func formatInfoBytes(n int64) string {
 func (m *Model) infoBodyLines(innerW int) []string {
 	var lines []string
 	add := func(s string) {
-		lines = append(lines, text.WrapText(s, innerW)...)
+		lines = append(lines, text.WrapText(text.Sanitize(s), innerW)...)
 	}
 	if !m.infoLoaded {
 		add("Loading…")

@@ -251,3 +251,25 @@ func TestInfoOpensFromMainModeOnly(t *testing.T) {
 		t.Error("i opened info over help")
 	}
 }
+
+func TestInfoBodyLinesSanitizesControlChars(t *testing.T) {
+	info := table.Info{
+		Name:   "evil\x1b[31m.csv",
+		Format: "CSV",
+		Rows:   1, TotalRows: 1, Cols: 1,
+		Columns:   []table.ColumnInfo{{Name: "col\x1b[32m\nnext"}},
+		CreatedBy: "bad\x1b[0m",
+		Metadata:  []table.KeyValue{{Key: "k\x1b[31m", Value: "v\x1b[0m"}},
+	}
+	m := &Model{showInfo: true, infoLoaded: true, info: info}
+	body := strings.Join(m.infoBodyLines(80), "\n")
+	if strings.Contains(body, "\x1b") {
+		t.Errorf("info body contains raw escape:\n%q", body)
+	}
+	if !strings.Contains(body, "evil^[[31m.csv") {
+		t.Errorf("name escape not rendered visibly:\n%s", body)
+	}
+	if !strings.Contains(body, "col^[[32m\\nnext") {
+		t.Errorf("column newline/escape not sanitized:\n%s", body)
+	}
+}
