@@ -244,6 +244,11 @@ type Model struct {
 	topRow   int
 	leftCol  int
 
+	// Cell selection.
+	selecting bool
+	selRow    int
+	selCol    int
+
 	// Search and goto input.
 	input             textinput.Model
 	searching         bool // user is typing a query
@@ -744,6 +749,9 @@ func (m *Model) ensureColVisible() {
 // visible. Call it after any cursor, data, size, or layout change.
 func (m *Model) syncViewport() {
 	m.clampCursor()
+	if m.selecting {
+		m.clampSelection()
+	}
 	m.ensureRowVisible()
 	m.ensureColVisible()
 }
@@ -934,6 +942,7 @@ func (m *Model) submitGoto() tea.Cmd {
 	if hasCol {
 		targetCol = col
 	}
+	m.clearSelection()
 	m.moveTo(targetRow, targetCol)
 	return nil
 }
@@ -1179,25 +1188,53 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	switch key {
+	case "v":
+		if m.selecting {
+			m.clearSelection()
+		} else {
+			m.startSelection()
+		}
 	case "?":
+		m.clearSelection()
 		m.showHelp = true
 		m.helpScroll = 0
 		m.showCell = false
 	case "enter":
+		m.clearSelection()
 		m.openCellPopup()
 	case "y":
+		if m.selecting {
+			return m.copySelectionCmd()
+		}
 		return m.startYank()
+	case "Y":
+		m.clearSelection()
+		return m.copyColumnCmd()
 	case "/":
+		m.clearSelection()
 		return m.startSearch()
 	case ":":
 		return m.startGoto(false)
 	case "$":
+		if m.selecting {
+			if m.meta.Cols > 0 {
+				m.moveTo(m.row, m.meta.Cols-1)
+			}
+			return nil
+		}
+		m.clearSelection()
 		return m.startGoto(true)
 	case "n":
+		m.clearSelection()
 		return m.matchStep(matchNext)
 	case "N":
+		m.clearSelection()
 		return m.matchStep(matchPrev)
 	case "esc":
+		if m.selecting {
+			m.clearSelection()
+			return nil
+		}
 		return m.clearSearch()
 	case "up", "k":
 		m.moveBy(-1, 0)

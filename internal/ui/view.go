@@ -206,6 +206,7 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 			loaded = true
 		}
 	}
+	sr0, sr1, sc0, sc1, hasSel := m.selectionRect()
 	for i, sp := range spans {
 		if i > 0 {
 			b.WriteString(styleSep.Render("│"))
@@ -228,11 +229,16 @@ func (m *Model) dataLine(r, gutterW int, spans []colSpan) string {
 		cell := " " + cellText + " "
 		_, isMatch := cb.Flags[table.Pos{Row: r, Col: sp.col}]
 		isMatch = isMatch && cb.FlagsSeq == m.searchSeq
+		selected := hasSel && r >= sr0 && r <= sr1 && sp.col >= sc0 && sp.col <= sc1
 		switch {
 		case isCurrent && isMatch:
 			b.WriteString(styleCurrentMatch.Render(cell))
 		case isCurrent:
 			b.WriteString(styleCurrent.Render(cell))
+		case selected && isMatch:
+			b.WriteString(styleSelectedMatch.Render(cell))
+		case selected:
+			b.WriteString(styleSelected.Render(cell))
 		case isMatch:
 			b.WriteString(styleMatch.Render(cell))
 		default:
@@ -281,6 +287,11 @@ func (m *Model) statusText() string {
 		}
 		if m.meta.Cols > 0 {
 			parts = append(parts, fmt.Sprintf("col %d/%d", m.col+1, m.meta.Cols))
+		}
+	}
+	if m.selecting {
+		if r0, r1, c0, c1, ok := m.selectionRect(); ok {
+			parts = append(parts, fmt.Sprintf("sel %d×%d", r1-r0+1, c1-c0+1))
 		}
 	}
 	if m.pendingLoadRow >= 0 {
