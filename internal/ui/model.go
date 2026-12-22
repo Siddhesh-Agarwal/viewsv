@@ -281,6 +281,9 @@ type Model struct {
 	notice         string
 	yankPending    bool
 	yankSeq        int
+
+	// Export state.
+	exporting bool
 }
 
 func NewModel(file, filename string, delimiter rune, noHeader bool) *Model {
@@ -550,6 +553,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.notice = msg.success
 		}
+		return m, nil
+
+	case exportedMsg:
+		m.exporting = false
+		m.exportResultNotice(msg)
 		return m, nil
 
 	case yankTimeoutMsg:
@@ -852,11 +860,7 @@ func (m *Model) startGoto(colOnly bool) tea.Cmd {
 	if m.store == nil {
 		return nil
 	}
-	if colOnly {
-		if m.meta.Cols == 0 {
-			return nil
-		}
-	} else if m.meta.Indexing || m.meta.Rows == 0 {
+	if colOnly && m.meta.Cols == 0 {
 		return nil
 	}
 	m.gotoing = true
@@ -866,7 +870,7 @@ func (m *Model) startGoto(colOnly bool) tea.Cmd {
 		m.input.Placeholder = "column"
 	} else {
 		m.input.Prompt = ":"
-		m.input.Placeholder = "row or row$col"
+		m.input.Placeholder = "row, row$col, or export path"
 	}
 	m.input.Reset()
 	w, _ := m.size()
@@ -926,24 +930,56 @@ func parseGotoValue(value string, colOnly bool, cols int) (row, col int, hasRow,
 }
 
 func (m *Model) submitGoto() tea.Cmd {
-	value := m.input.Value()
+	raw := m.input.Value()
 	colOnly := m.gotoCol
 	m.gotoing = false
 	m.gotoCol = false
 	m.resetInput()
-	row, col, hasRow, hasCol, ok := parseGotoValue(value, colOnly, m.meta.Cols)
-	if !ok {
+	if colOnly {
+		row, col, hasRow, hasCol, ok := parseGotoValue(raw, true, m.meta.Cols)
+		if !ok {
+			return nil
+		}
+		targetRow, targetCol := m.row, m.col
+		if hasRow {
+			targetRow = row
+		}
+		if hasCol {
+			targetCol = col
+		}
+		m.clearSelection()
+		m.moveTo(targetRow, targetCol)
 		return nil
 	}
-	targetRow, targetCol := m.row, m.col
-	if hasRow {
-		targetRow = row
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil
 	}
-	if hasCol {
-		targetCol = col
+	first := value[0]
+	if (first >= '0' && first <= '9') || first == '$' {
+		if m.meta.Indexing {
+			return nil
+		}
+		row, col, hasRow, hasCol, ok := parseGotoValue(value, false, m.meta.Cols)
+		if !ok {
+			return nil
+		}
+		targetRow, targetCol := m.row, m.col
+		if hasRow {
+			targetRow = row
+		}
+		if hasCol {
+			targetCol = col
+		}
+		m.clearSelection()
+		m.moveTo(targetRow, targetCol)
+		return nil
 	}
-	m.clearSelection()
-	m.moveTo(targetRow, targetCol)
+	word, rest := parsePromptCommand(value)
+	if word == "export" {
+		return m.startExport(strings.TrimSpace(rest))
+	}
+	m.notice = "unknown command: " + word
 	return nil
 }
 
@@ -958,7 +994,7 @@ func (m *Model) handleGotoInput(k tea.KeyMsg) tea.Cmd {
 		m.cancelGoto()
 		return nil
 	}
-	if k.Type == tea.KeyRunes {
+	if k.Type == tea.KeyRunes && m.gotoCol {
 		hasDollar := m.gotoCol || strings.ContainsRune(m.input.Value(), '$')
 		allowed := make([]rune, 0, len(k.Runes))
 		for _, r := range k.Runes {
