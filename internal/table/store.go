@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
-	"strings"
 )
 
 const maxColWidth = 40
@@ -87,6 +85,7 @@ type inputFormat int
 const (
 	formatCSV inputFormat = iota
 	formatParquet
+	formatJSONL
 )
 
 func Open(opts Options) (*Store, error) {
@@ -122,22 +121,10 @@ func Open(opts Options) (*Store, error) {
 	}
 
 	br := bufio.NewReaderSize(in.stream, sniffSampleBytes+1)
-	format := formatCSV
-	extName := opts.File
-	if extName == "" {
-		extName = opts.Filename
-	}
-	if strings.EqualFold(filepath.Ext(extName), ".parquet") {
-		format = formatParquet
-	} else if opts.Delimiter == 0 {
-		prefix, err := br.Peek(4)
-		if err != nil && err != io.EOF {
-			in.Close()
-			return nil, sourceErr(err)
-		}
-		if len(prefix) == 4 && (string(prefix) == "PAR1" || string(prefix) == "PARE") {
-			format = formatParquet
-		}
+	format, err := detectInputFormat(opts, br)
+	if err != nil {
+		in.Close()
+		return nil, sourceErr(err)
 	}
 
 	if format == formatParquet {
@@ -162,6 +149,23 @@ func Open(opts Options) (*Store, error) {
 			in.size = info.Size()
 		}
 		backend, err := openParquet(in, displayName, opts.Limits, opts.RowLimit)
+		if err != nil {
+			in.Close()
+			return nil, err
+		}
+		return &Store{backend: backend}, nil
+	}
+
+	if format == formatJSONL {
+		if opts.Delimiter != 0 {
+			in.Close()
+			return nil, fmt.Errorf("%s: --delimiter is not supported for JSONL files", displayName)
+		}
+		if opts.NoHeader {
+			in.Close()
+			return nil, fmt.Errorf("%s: --no-header is not supported for JSONL files", displayName)
+		}
+		backend, err := openJSONL(in, br, opts, displayName, isStdin)
 		if err != nil {
 			in.Close()
 			return nil, err
