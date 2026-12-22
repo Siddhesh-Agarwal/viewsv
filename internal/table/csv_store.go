@@ -334,7 +334,9 @@ func (s *csvStore) Scan(maxRows int) ScanResult {
 			return err
 		}
 		blocks = append(blocks, DataBlock{Ref: ref, Rows: s.curRows})
+		s.mu.Lock()
 		s.publishedRows += ref.Rows
+		s.mu.Unlock()
 		s.curRows = nil
 		s.curBytes = 0
 		return nil
