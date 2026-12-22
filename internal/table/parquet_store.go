@@ -31,6 +31,7 @@ type parquetStore struct {
 	widths      []int
 	formatters  []func(parquet.Value) string
 	rowGroups   []parquetRowGroup
+	info        Info
 
 	done   bool
 	closed bool
@@ -123,6 +124,7 @@ func openParquet(in *input, displayName string, lim Limits, rowLimit RowLimit) (
 		widths:      widths,
 		formatters:  formatters,
 		rowGroups:   rowGroups,
+		info:        buildParquetInfo(displayName, size, totalRows, visibleRows, root.Columns(), f.Metadata()),
 	}, nil
 }
 
@@ -237,6 +239,10 @@ func (s *parquetStore) LoadBlock(row int) (DataBlock, error) {
 		Rows:   rows,
 		Widths: widths,
 	}, nil
+}
+
+func (s *parquetStore) Info() Info {
+	return s.info
 }
 
 func (s *parquetStore) FormatRow(record []string, cols int) (string, error) {

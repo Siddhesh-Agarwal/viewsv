@@ -74,6 +74,7 @@ type tableBackend interface {
 	LoadBlock(row int) (DataBlock, error)
 	search(ctx context.Context, query string, col int, regex bool, memLimit int) (*HitList, error)
 	FormatRow(record []string, cols int) (string, error)
+	Info() Info
 	Close() error
 }
 
@@ -202,6 +203,11 @@ func (s *Store) SearchColumnRegex(ctx context.Context, query string, col, memLim
 
 func (s *Store) FormatRow(record []string, cols int) (string, error) {
 	return s.backend.FormatRow(record, cols)
+}
+
+// Info returns the table's format and metadata as of the current scan state.
+func (s *Store) Info() Info {
+	return s.backend.Info()
 }
 
 func (s *Store) Close() error {
