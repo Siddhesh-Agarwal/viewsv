@@ -65,6 +65,9 @@ func (m *Model) View() string {
 	if m.showCell {
 		return m.cellView(w, h)
 	}
+	if m.showInfo {
+		return m.infoView(w, h)
+	}
 	return m.tableView(w, h)
 }
 

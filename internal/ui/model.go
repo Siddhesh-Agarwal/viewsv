@@ -275,6 +275,10 @@ type Model struct {
 	showCell   bool
 	cellScroll int
 	cellValue  string
+	showInfo   bool
+	info       table.Info
+	infoLoaded bool
+	infoScroll int
 
 	// Copy feedback.
 	writeClipboard func(string) error
@@ -397,6 +401,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.showHelp {
 			m.clampHelpScroll()
+		}
+		if m.showInfo {
+			m.clampInfoScroll()
 		}
 		if m.loaded && m.loadErr == nil {
 			m.syncViewport()
@@ -558,6 +565,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case exportedMsg:
 		m.exporting = false
 		m.exportResultNotice(msg)
+		return m, nil
+
+	case infoMsg:
+		m.info = msg.info
+		m.infoLoaded = true
+		m.clampInfoScroll()
 		return m, nil
 
 	case yankTimeoutMsg:
@@ -1223,6 +1236,29 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 		}
 		return nil
 	}
+	if m.showInfo {
+		w, h := m.size()
+		_, visible, _, _ := m.infoLayout(w, h)
+		maxScroll := m.infoMaxScroll()
+		switch key {
+		case "esc", "i", "enter":
+			m.showInfo = false
+			m.infoScroll = 0
+		case "up", "k":
+			m.infoScroll = clamp(m.infoScroll-1, 0, maxScroll)
+		case "down", "j":
+			m.infoScroll = clamp(m.infoScroll+1, 0, maxScroll)
+		case "pgup":
+			m.infoScroll = clamp(m.infoScroll-visible, 0, maxScroll)
+		case "pgdown":
+			m.infoScroll = clamp(m.infoScroll+visible, 0, maxScroll)
+		case "g":
+			m.infoScroll = 0
+		case "G":
+			m.infoScroll = maxScroll
+		}
+		return nil
+	}
 	switch key {
 	case "v":
 		if m.selecting {
@@ -1238,6 +1274,14 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 	case "enter":
 		m.clearSelection()
 		m.openCellPopup()
+	case "i":
+		m.clearSelection()
+		m.showHelp = false
+		m.showCell = false
+		m.showInfo = true
+		m.infoLoaded = false
+		m.infoScroll = 0
+		return infoCmd(m.store)
 	case "y":
 		if m.selecting {
 			return m.copySelectionCmd()
