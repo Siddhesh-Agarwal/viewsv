@@ -14,26 +14,31 @@ const (
 	maxHelpWidth  = 64
 )
 
-var helpEntries = []string{
-	"↑/k ↓/j      move up / down",
-	"←/h →/l      move left / right",
-	"PgUp PgDn    page up / down",
-	"g / G        first / last row",
-	":N / :N$M    go to row N / row N col M",
-	"0 / $M       first col / goto col M (empty=last)",
-	":export <path>   export selection or all rows",
-	"Enter        full cell value",
-	"p                toggle pretty/raw JSON in cell popup",
-	"y / yy       copy cell / row",
-	"v                select cells (y copies as TSV)",
-	"Y                copy column",
-	"/ / $/       search all cells / column",
-	"Ctrl+R       toggle regex search",
-	"n / N        next / previous match",
-	"Esc          clear search / close overlay",
-	"i                file info and schema",
-	"?            help",
-	"q / Ctrl+C   quit",
+type helpEntry struct {
+	keys string
+	desc string
+}
+
+var helpEntries = []helpEntry{
+	{"↑/k ↓/j", "move up / down"},
+	{"←/h →/l", "move left / right"},
+	{"PgUp PgDn", "page up / down"},
+	{"g / G", "first / last row"},
+	{":N / :N$M", "go to row N / row N col M"},
+	{"0 / $M", "first col / goto col M (empty=last)"},
+	{":export <path>", "export selection or all rows"},
+	{"Enter", "full cell value"},
+	{"p", "toggle pretty/raw JSON in cell popup"},
+	{"y / yy", "copy cell / row"},
+	{"v", "select cells (y copies as TSV)"},
+	{"Y", "copy column"},
+	{"/ / $/", "search all cells / column"},
+	{"Ctrl+R", "toggle regex search"},
+	{"n / N", "next / previous match"},
+	{"Esc", "clear search / close overlay"},
+	{"i", "file info and schema"},
+	{"?", "help"},
+	{"q / Ctrl+C", "quit"},
 }
 
 // popupLayout returns the popup's inner content width, how many value lines
@@ -158,9 +163,30 @@ func popupFooter(start, end, total, visible, width int, canPretty bool) string {
 }
 
 func helpBodyLines(innerW int) []string {
+	keyW := 0
+	for _, entry := range helpEntries {
+		if w := text.DisplayWidth(entry.keys); w > keyW {
+			keyW = w
+		}
+	}
+	const gap = 2
+	descW := innerW - keyW - gap
 	var body []string
 	for _, entry := range helpEntries {
-		body = append(body, text.WrapText(entry, innerW)...)
+		if descW < 8 {
+			body = append(body, text.WrapText(entry.keys, innerW)...)
+			body = append(body, text.WrapWords(entry.desc, innerW)...)
+			continue
+		}
+		wrapped := text.WrapWords(entry.desc, descW)
+		indent := keyW + gap
+		for i, line := range wrapped {
+			if i == 0 {
+				body = append(body, padRight(entry.keys, keyW)+strings.Repeat(" ", gap)+line)
+			} else {
+				body = append(body, strings.Repeat(" ", indent)+line)
+			}
+		}
 	}
 	return body
 }

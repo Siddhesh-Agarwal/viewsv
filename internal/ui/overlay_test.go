@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/siddhesh-agarwal/viewsv/internal/table"
+	"github.com/siddhesh-agarwal/viewsv/internal/text"
 )
 
 func TestCellPopupShowsFullValueAndScrolls(t *testing.T) {
@@ -172,6 +173,114 @@ func TestHelpOverlay(t *testing.T) {
 	}
 	if m.query != "" {
 		t.Errorf("esc while help open affected search: query=%q", m.query)
+	}
+}
+
+func TestHelpEntriesAlignDescriptions(t *testing.T) {
+	expected := []struct{ key, desc string }{
+		{"↑/k ↓/j", "move up / down"},
+		{"←/h →/l", "move left / right"},
+		{"PgUp PgDn", "page up / down"},
+		{"g / G", "first / last row"},
+		{":N / :N$M", "go to row N / row N col M"},
+		{"0 / $M", "first col / goto col M (empty=last)"},
+		{":export <path>", "export selection or all rows"},
+		{"Enter", "full cell value"},
+		{"p", "toggle pretty/raw JSON in cell popup"},
+		{"y / yy", "copy cell / row"},
+		{"v", "select cells (y copies as TSV)"},
+		{"Y", "copy column"},
+		{"/ / $/", "search all cells / column"},
+		{"Ctrl+R", "toggle regex search"},
+		{"n / N", "next / previous match"},
+		{"Esc", "clear search / close overlay"},
+		{"i", "file info and schema"},
+		{"?", "help"},
+		{"q / Ctrl+C", "quit"},
+	}
+	lines := helpBodyLines(maxHelpWidth)
+	if len(lines) != len(expected) {
+		t.Fatalf("got %d help lines at width %d, want %d", len(lines), maxHelpWidth, len(expected))
+	}
+	maxKeyW := 0
+	for _, e := range expected {
+		if w := text.DisplayWidth(e.key); w > maxKeyW {
+			maxKeyW = w
+		}
+	}
+	wantCol := maxKeyW + 2
+	for i, e := range expected {
+		line := lines[i]
+		if !strings.HasPrefix(line, e.key) || !strings.HasSuffix(line, e.desc) {
+			t.Errorf("line %d = %q, want key %q and description %q", i, line, e.key, e.desc)
+			continue
+		}
+		prefix := strings.TrimSuffix(line, e.desc)
+		if col := text.DisplayWidth(prefix); col != wantCol {
+			t.Errorf("line %d description starts at column %d, want %d: %q", i, col, wantCol, line)
+		}
+	}
+}
+
+func TestHelpDescriptionsWrapWithHangingIndent(t *testing.T) {
+	const width = 40
+	lines := helpBodyLines(width)
+	descCol := -1
+	for _, line := range lines {
+		if strings.HasSuffix(line, "move up / down") {
+			descCol = text.DisplayWidth(strings.TrimSuffix(line, "move up / down"))
+		}
+		if w := text.DisplayWidth(line); w > width {
+			t.Errorf("help line width %d exceeds %d: %q", w, width, line)
+		}
+	}
+	if descCol < 0 {
+		t.Fatalf("help body missing first entry: %q", lines)
+	}
+	foundFirst, foundContinuation := false, false
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "p ") || !strings.HasSuffix(strings.TrimRight(line, " "), "toggle pretty/raw JSON") {
+			continue
+		}
+		foundFirst = true
+		if i+1 >= len(lines) {
+			t.Errorf("wrapped description missing continuation line: %q", lines)
+			break
+		}
+		next := lines[i+1]
+		if strings.HasPrefix(next, strings.Repeat(" ", descCol)) && strings.HasSuffix(next, "in cell popup") {
+			foundContinuation = true
+		} else {
+			t.Errorf("continuation line = %q, want %d-space indent and remaining words", next, descCol)
+		}
+	}
+	if !foundFirst {
+		t.Errorf("wrapped description first line not found: %q", lines)
+	}
+	if !foundContinuation {
+		t.Errorf("wrapped description continuation not found: %q", lines)
+	}
+}
+
+func TestHelpStacksOnNarrowWidth(t *testing.T) {
+	const width = 14
+	lines := helpBodyLines(width)
+	for _, line := range lines {
+		if w := text.DisplayWidth(line); w > width {
+			t.Errorf("help line width %d exceeds %d: %q", w, width, line)
+		}
+	}
+	for _, word := range []string{"selection", "schema", "pretty/raw"} {
+		found := false
+		for _, line := range lines {
+			if strings.Contains(" "+line+" ", " "+word+" ") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("word %q was split across lines: %q", word, lines)
+		}
 	}
 }
 
