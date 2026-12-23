@@ -244,6 +244,11 @@ type Model struct {
 	topRow   int
 	leftCol  int
 
+	// Cell selection.
+	selecting bool
+	selRow    int
+	selCol    int
+
 	// Search and goto input.
 	input             textinput.Model
 	searching         bool // user is typing a query
@@ -270,12 +275,21 @@ type Model struct {
 	showCell   bool
 	cellScroll int
 	cellValue  string
+	cellIsJSON bool
+	cellRaw    bool
+	showInfo   bool
+	info       table.Info
+	infoLoaded bool
+	infoScroll int
 
 	// Copy feedback.
 	writeClipboard func(string) error
 	notice         string
 	yankPending    bool
 	yankSeq        int
+
+	// Export state.
+	exporting bool
 }
 
 func NewModel(file, filename string, delimiter rune, noHeader bool) *Model {
@@ -389,6 +403,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.showHelp {
 			m.clampHelpScroll()
+		}
+		if m.showInfo {
+			m.clampInfoScroll()
 		}
 		if m.loaded && m.loadErr == nil {
 			m.syncViewport()
@@ -545,6 +562,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.notice = msg.success
 		}
+		return m, nil
+
+	case exportedMsg:
+		m.exporting = false
+		m.exportResultNotice(msg)
+		return m, nil
+
+	case infoMsg:
+		m.info = msg.info
+		m.infoLoaded = true
+		m.clampInfoScroll()
 		return m, nil
 
 	case yankTimeoutMsg:
@@ -744,6 +772,9 @@ func (m *Model) ensureColVisible() {
 // visible. Call it after any cursor, data, size, or layout change.
 func (m *Model) syncViewport() {
 	m.clampCursor()
+	if m.selecting {
+		m.clampSelection()
+	}
 	m.ensureRowVisible()
 	m.ensureColVisible()
 }
@@ -844,11 +875,7 @@ func (m *Model) startGoto(colOnly bool) tea.Cmd {
 	if m.store == nil {
 		return nil
 	}
-	if colOnly {
-		if m.meta.Cols == 0 {
-			return nil
-		}
-	} else if m.meta.Indexing || m.meta.Rows == 0 {
+	if colOnly && m.meta.Cols == 0 {
 		return nil
 	}
 	m.gotoing = true
@@ -858,7 +885,7 @@ func (m *Model) startGoto(colOnly bool) tea.Cmd {
 		m.input.Placeholder = "column"
 	} else {
 		m.input.Prompt = ":"
-		m.input.Placeholder = "row or row$col"
+		m.input.Placeholder = "row, row$col, or export path"
 	}
 	m.input.Reset()
 	w, _ := m.size()
@@ -918,23 +945,56 @@ func parseGotoValue(value string, colOnly bool, cols int) (row, col int, hasRow,
 }
 
 func (m *Model) submitGoto() tea.Cmd {
-	value := m.input.Value()
+	raw := m.input.Value()
 	colOnly := m.gotoCol
 	m.gotoing = false
 	m.gotoCol = false
 	m.resetInput()
-	row, col, hasRow, hasCol, ok := parseGotoValue(value, colOnly, m.meta.Cols)
-	if !ok {
+	if colOnly {
+		row, col, hasRow, hasCol, ok := parseGotoValue(raw, true, m.meta.Cols)
+		if !ok {
+			return nil
+		}
+		targetRow, targetCol := m.row, m.col
+		if hasRow {
+			targetRow = row
+		}
+		if hasCol {
+			targetCol = col
+		}
+		m.clearSelection()
+		m.moveTo(targetRow, targetCol)
 		return nil
 	}
-	targetRow, targetCol := m.row, m.col
-	if hasRow {
-		targetRow = row
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil
 	}
-	if hasCol {
-		targetCol = col
+	first := value[0]
+	if (first >= '0' && first <= '9') || first == '$' {
+		if m.meta.Indexing {
+			return nil
+		}
+		row, col, hasRow, hasCol, ok := parseGotoValue(value, false, m.meta.Cols)
+		if !ok {
+			return nil
+		}
+		targetRow, targetCol := m.row, m.col
+		if hasRow {
+			targetRow = row
+		}
+		if hasCol {
+			targetCol = col
+		}
+		m.clearSelection()
+		m.moveTo(targetRow, targetCol)
+		return nil
 	}
-	m.moveTo(targetRow, targetCol)
+	word, rest := parsePromptCommand(value)
+	if word == "export" {
+		return m.startExport(strings.TrimSpace(rest))
+	}
+	m.notice = "unknown command: " + word
 	return nil
 }
 
@@ -949,7 +1009,7 @@ func (m *Model) handleGotoInput(k tea.KeyMsg) tea.Cmd {
 		m.cancelGoto()
 		return nil
 	}
-	if k.Type == tea.KeyRunes {
+	if k.Type == tea.KeyRunes && m.gotoCol {
 		hasDollar := m.gotoCol || strings.ContainsRune(m.input.Value(), '$')
 		allowed := make([]rune, 0, len(k.Runes))
 		for _, r := range k.Runes {
@@ -1175,29 +1235,93 @@ func (m *Model) handleKey(k tea.KeyMsg) tea.Cmd {
 			m.cellScroll = 0
 		case "G":
 			m.cellScroll = maxScroll
+		case "p":
+			if m.cellIsJSON {
+				m.cellRaw = !m.cellRaw
+				m.cellScroll = 0
+			}
+		}
+		return nil
+	}
+	if m.showInfo {
+		w, h := m.size()
+		_, visible, _, _ := m.infoLayout(w, h)
+		maxScroll := m.infoMaxScroll()
+		switch key {
+		case "esc", "i", "enter":
+			m.showInfo = false
+			m.infoScroll = 0
+		case "up", "k":
+			m.infoScroll = clamp(m.infoScroll-1, 0, maxScroll)
+		case "down", "j":
+			m.infoScroll = clamp(m.infoScroll+1, 0, maxScroll)
+		case "pgup":
+			m.infoScroll = clamp(m.infoScroll-visible, 0, maxScroll)
+		case "pgdown":
+			m.infoScroll = clamp(m.infoScroll+visible, 0, maxScroll)
+		case "g":
+			m.infoScroll = 0
+		case "G":
+			m.infoScroll = maxScroll
 		}
 		return nil
 	}
 	switch key {
+	case "v":
+		if m.selecting {
+			m.clearSelection()
+		} else {
+			m.startSelection()
+		}
 	case "?":
+		m.clearSelection()
 		m.showHelp = true
 		m.helpScroll = 0
 		m.showCell = false
 	case "enter":
+		m.clearSelection()
 		m.openCellPopup()
+	case "i":
+		m.clearSelection()
+		m.showHelp = false
+		m.showCell = false
+		m.showInfo = true
+		m.infoLoaded = false
+		m.infoScroll = 0
+		return infoCmd(m.store)
 	case "y":
+		if m.selecting {
+			return m.copySelectionCmd()
+		}
 		return m.startYank()
+	case "Y":
+		m.clearSelection()
+		return m.copyColumnCmd()
 	case "/":
+		m.clearSelection()
 		return m.startSearch()
 	case ":":
 		return m.startGoto(false)
 	case "$":
+		if m.selecting {
+			if m.meta.Cols > 0 {
+				m.moveTo(m.row, m.meta.Cols-1)
+			}
+			return nil
+		}
+		m.clearSelection()
 		return m.startGoto(true)
 	case "n":
+		m.clearSelection()
 		return m.matchStep(matchNext)
 	case "N":
+		m.clearSelection()
 		return m.matchStep(matchPrev)
 	case "esc":
+		if m.selecting {
+			m.clearSelection()
+			return nil
+		}
 		return m.clearSearch()
 	case "up", "k":
 		m.moveBy(-1, 0)

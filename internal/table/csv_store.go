@@ -46,6 +46,7 @@ type csvStore struct {
 	provisionalWidths []int
 
 	done        bool
+	totalKnown  bool
 	closed      bool
 	stickyErr   error
 	errSnapshot Snapshot
@@ -333,7 +334,9 @@ func (s *csvStore) Scan(maxRows int) ScanResult {
 			return err
 		}
 		blocks = append(blocks, DataBlock{Ref: ref, Rows: s.curRows})
+		s.mu.Lock()
 		s.publishedRows += ref.Rows
+		s.mu.Unlock()
 		s.curRows = nil
 		s.curBytes = 0
 		return nil
@@ -404,6 +407,9 @@ func (s *csvStore) Scan(maxRows int) ScanResult {
 	if s.closed {
 		return ScanResult{Blocks: blocks, Err: ErrTableStoreClosed}
 	}
+	if reachedEOF {
+		s.totalKnown = true
+	}
 
 	if readErr != nil {
 		if !s.provisionalReady {
@@ -439,6 +445,34 @@ func (s *csvStore) Scan(maxRows int) ScanResult {
 
 func (s *csvStore) Delimiter() rune {
 	return s.delim
+}
+
+func (s *csvStore) Info() Info {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, visible := s.visibleWindowLocked()
+	total := -1
+	if s.totalKnown {
+		total = s.publishedRows
+	}
+	header := storeDisplayHeader(s.header, s.cols, s.noHeader)
+	cols := make([]ColumnInfo, len(header))
+	for i, name := range header {
+		cols[i] = ColumnInfo{Name: name}
+	}
+	return Info{
+		Name:      s.displayName,
+		Format:    "CSV",
+		Delimiter: s.delim,
+		SizeBytes: s.totalBytes,
+		Rows:      visible,
+		TotalRows: total,
+		Cols:      s.cols,
+		Indexing:  !s.done,
+		Columns:   cols,
+	}
 }
 
 func (s *csvStore) FormatRow(record []string, cols int) (string, error) {

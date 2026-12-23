@@ -73,13 +73,13 @@ func TestGotoCancelFilteringAndPromptReset(t *testing.T) {
 	m := makeNavModel(t, 20, 8, 40, 10)
 	m.moveTo(2, 2)
 
-	m.handleKey(keyMsg(":"))
+	m.handleKey(keyMsg("$"))
 	m.handleKey(keyMsg("12x$3q$"))
-	if got := m.input.Value(); got != "12$3" {
-		t.Errorf("goto input value = %q, want %q", got, "12$3")
+	if got := m.input.Value(); got != "123" {
+		t.Errorf("$ input value = %q, want %q", got, "123")
 	}
 	if cmd := m.handleKey(keyMsg("q")); cmd != nil {
-		t.Error("q while entering goto returned a command")
+		t.Error("q while entering $ returned a command")
 	}
 	m.handleKey(keyMsg("esc"))
 	if m.input.Focused() {
@@ -88,6 +88,14 @@ func TestGotoCancelFilteringAndPromptReset(t *testing.T) {
 	if m.row != 2 || m.col != 2 {
 		t.Errorf("canceled goto moved cursor to (%d,%d), want (2,2)", m.row, m.col)
 	}
+
+	// The : prompt accepts free text for commands.
+	m.handleKey(keyMsg(":"))
+	m.handleKey(keyMsg("export a b.csv"))
+	if got := m.input.Value(); got != "export a b.csv" {
+		t.Errorf(": input value = %q, want %q", got, "export a b.csv")
+	}
+	m.handleKey(keyMsg("esc"))
 
 	m.handleKey(keyMsg(":"))
 	m.handleKey(keyMsg("esc"))
@@ -109,16 +117,21 @@ func TestGotoCancelFilteringAndPromptReset(t *testing.T) {
 func TestGotoEmptyAndColumnlessGrids(t *testing.T) {
 	empty := makeNavModel(t, 0, 0, 40, 10)
 	empty.handleKey(keyMsg(":"))
+	if !empty.input.Focused() {
+		t.Error("command prompt did not open on empty grid")
+	}
+	empty.handleKey(keyMsg("esc"))
 	empty.handleKey(keyMsg("$"))
 	if empty.input.Focused() {
-		t.Error("goto input opened on empty grid")
+		t.Error("column goto opened on columnless grid")
 	}
 
 	headerOnly := makeNavModel(t, 0, 3, 40, 10)
 	headerOnly.handleKey(keyMsg(":"))
-	if headerOnly.input.Focused() {
-		t.Error("row goto opened with no data rows")
+	if !headerOnly.input.Focused() {
+		t.Error("command prompt did not open with no data rows")
 	}
+	headerOnly.handleKey(keyMsg("esc"))
 	headerOnly.handleKey(keyMsg("$"))
 	if !headerOnly.input.Focused() {
 		t.Fatal("column goto did not open on header-only grid")
@@ -145,15 +158,21 @@ func TestGotoBlockedWhileIndexing(t *testing.T) {
 		t.Fatal("expected indexing to be in progress")
 	}
 	m.handleKey(keyMsg(":"))
-	if m.input.Focused() {
-		t.Error("row goto opened during indexing")
+	if !m.input.Focused() {
+		t.Fatal("command prompt did not open during indexing")
+	}
+	m.handleKey(keyMsg("3"))
+	m.handleKey(keyMsg("enter"))
+	if m.row != 0 || m.gotoing || m.input.Focused() {
+		t.Errorf("goto during indexing: row=%d gotoing=%v focused=%v, want row 0 and closed prompt", m.row, m.gotoing, m.input.Focused())
 	}
 	m.handleKey(keyMsg("$"))
 	if !m.input.Focused() {
 		t.Error("column goto blocked during indexing")
 	}
+	m.handleKey(keyMsg("esc"))
 	m.handleKey(keyMsg("/"))
 	if m.searching {
-		t.Error("column search opened during indexing")
+		t.Error("search opened during indexing")
 	}
 }
